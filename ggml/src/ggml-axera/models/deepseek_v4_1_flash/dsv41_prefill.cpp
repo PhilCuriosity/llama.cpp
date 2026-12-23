@@ -342,8 +342,8 @@ bool dsv41_rank_engine::run_macro_prefill_2048_all_ranks_slot(int               
                                                               comm_group &          comm,
                                                               multichip_scheduler & sched,
                                                               bool                  in_graph_comm,
-                                                              bool                  ced_enc_only) {
-    if (mp_active()) return mp_->run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos, emb_2048_bf16, context_len, in_graph_comm, ced_enc_only);
+                                                              bool                  ced_enc_only, int sp4_flags) {
+    if (mp_active()) return mp_->run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos, emb_2048_bf16, context_len, in_graph_comm, ced_enc_only, sp4_flags);
     if (!macro_prefill_2048_ready() || !emb_2048_bf16) return false;
     if (macro_2048_plans_.empty() || !macro_2048_plans_[0].ready) {
         if (!build_macro_2048_exec_plan()) return false;
@@ -655,16 +655,26 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
         const mc_kernel_handle * k_kv = (lspec.mode == dsv41_layer_mode::FULL) ? rk.sp4_kv_append_full
                                       : (lspec.mode == dsv41_layer_mode::PUBLISH ? rk.sp4_kv_append_publish : rk.sp4_kv_append_swa);
         const mc_kernel_handle * k_at = rk.sp4_attn_rep[(size_t) l];
+        ls.fused_ffn = (std::find(k_at->input_names.begin(), k_at->input_names.end(), "m_hc") != k_at->input_names.end());
+        const bool   pp_odd  = ls.fused_ffn && ((l & 1) != 0);
+        void *       res_in  = pp_odd ? mb.residual_alt.ptr : mb.residual.ptr;
+        void *       pre_in  = pp_odd ? mb.mhc_pre_b.ptr    : mb.mhc_pre_a.ptr;
+        void *       post_in = pp_odd ? mb.mhc_post_b.ptr   : mb.mhc_post_a.ptr;
+        void *       comb_in = pp_odd ? mb.mhc_comb_b.ptr   : mb.mhc_comb_a.ptr;
+        void *       res_out = pp_odd ? mb.residual.ptr     : mb.residual_alt.ptr;
+        void *       pre_out = pp_odd ? mb.mhc_pre_a.ptr    : mb.mhc_pre_b.ptr;
+        void *       post_out= pp_odd ? mb.mhc_post_a.ptr   : mb.mhc_post_b.ptr;
+        void *       comb_out= pp_odd ? mb.mhc_comb_a.ptr   : mb.mhc_comb_b.ptr;
 
         for (int ci = 0; ci < 2; ++ci) {
             const int    gc = 2 * gr + ci;
             const auto & mr = mb.meta_chunks[(size_t) gc][(size_t) std::clamp(lspec.ratio, 0, 2)];
             std::map<std::string, mc_io_tensor> in_base = {
-                { "residual",       { offp(mb.residual.ptr,   (size_t) ci * c_res_b),  c_res_b  } },
-                { "incoming_pre",   { offp(mb.mhc_pre_a.ptr,  (size_t) ci * c_pre_b),  c_pre_b  } },
+                { "residual",       { offp(res_in,            (size_t) ci * c_res_b),  c_res_b  } },
+                { "incoming_pre",   { offp(pre_in,            (size_t) ci * c_pre_b),  c_pre_b  } },
                 { "prev_branch",    { offp(mb.ar_recv.ptr,    (size_t) gc * c_full_b), c_full_b } },
-                { "prev_post",      { offp(mb.mhc_post_a.ptr, (size_t) ci * c_pre_b),  c_pre_b  } },
-                { "prev_comb",      { offp(mb.mhc_comb_a.ptr, (size_t) ci * c_comb_b), c_comb_b } },
+                { "prev_post",      { offp(post_in,           (size_t) ci * c_pre_b),  c_pre_b  } },
+                { "prev_comb",      { offp(comb_in,           (size_t) ci * c_comb_b), c_comb_b } },
                 { "positions",      { mr.positions.ptr, c_i32_b } },
                 { "cos",            { mr.cos.ptr, c_rot_b } },
                 { "sin",            { mr.sin.ptr, c_rot_b } },
@@ -702,10 +712,10 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
                 in_kv["swa"]       = { sb.swa_scratch.ptr,       sb.swa_scratch.bytes };
                 in_kv["swa_scale"] = { sb.swa_scale_scratch.ptr, sb.swa_scale_scratch.bytes };
                 std::map<std::string, mc_io_tensor> out_kv = {
-                    { "residual_out", { sb.dummy_res.ptr,  sb.dummy_res.bytes  } },
-                    { "next_pre",     { sb.dummy_pre.ptr,  sb.dummy_pre.bytes  } },
-                    { "post",         { sb.dummy_post.ptr, sb.dummy_post.bytes } },
-                    { "comb",         { sb.dummy_comb.ptr, sb.dummy_comb.bytes } },
+                    { "residual_out", { sb.dummy_res.ptr,  c_res_b  } },
+                    { "next_pre",     { sb.dummy_pre.ptr,  c_pre_b  } },
+                    { "post",         { sb.dummy_post.ptr, c_pre_b  } },
+                    { "comb",         { sb.dummy_comb.ptr, c_comb_b } },
                     { "swa",          { sb.swa_scratch.ptr,       sb.swa_scratch.bytes } },
                     { "swa_scale",    { sb.swa_scale_scratch.ptr, sb.swa_scale_scratch.bytes } },
                 };
@@ -719,30 +729,61 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
                 if (!dsv41_bind_named_io(*k_kv, in_kv, out_kv, ls.kv_append[ci], 0)) return false;
             }
 
-            // 2. sp4_attn_rep (Full 64-Head Replicated Attention, 0 Attn AllReduce!)
-            auto in_at = in_base;
+            // 2. sp4_attn_rep (2x256 Full 64-Head Replicated Attention + optional fused FFN mHC prep)
+            const size_t tq_b  = kChunk * 32768u * sizeof(uint16_t);
+            auto         in_at = in_base;
             in_at["swa"]       = { ka_p.layers[l].swa.ptr,       ka_p.layers[l].swa.bytes };
             in_at["swa_scale"] = { ka_p.layers[l].swa_scale.ptr, ka_p.layers[l].swa_scale.bytes };
-            in_at["tmp_q"]     = { sb.tmp_q_rep.ptr,             sb.tmp_q_rep.bytes };
-            std::map<std::string, mc_io_tensor> out_at = {
-                { "residual_out", { offp(mb.residual_alt.ptr, (size_t) ci * c_res_b),  c_res_b  } },
-                { "next_pre",     { offp(mb.mhc_pre_b.ptr,    (size_t) ci * c_pre_b),  c_pre_b  } },
-                { "partial",      { offp(mb.moe_partial.ptr,  (size_t) ci * c_full_b), c_full_b } },
-                { "post",         { offp(mb.mhc_post_b.ptr,   (size_t) ci * c_pre_b),  c_pre_b  } },
-                { "comb",         { offp(mb.mhc_comb_b.ptr,   (size_t) ci * c_comb_b), c_comb_b } },
-                { "swa",          { ka_p.layers[l].swa.ptr,       ka_p.layers[l].swa.bytes } },
-                { "swa_scale",    { ka_p.layers[l].swa_scale.ptr, ka_p.layers[l].swa_scale.bytes } },
-                { "tmp_q",        { sb.tmp_q_rep.ptr,             sb.tmp_q_rep.bytes } },
-            };
+            in_at["tmp_q"]     = { sb.tmp_q_rep.ptr,             tq_b };
+            if (ls.fused_ffn && rw) {
+                const char * m_keys[4] = { "hc", "base", "gain", "norm" };
+                const char * m_dsts[4] = { "m_hc", "m_base", "m_gain", "m_norm" };
+                for (int mi = 0; mi < 4; ++mi) {
+                    if (auto it = rw->moe[l].find(m_keys[mi]); it != rw->moe[l].end() && it->second.ptr) {
+                        in_at[m_dsts[mi]] = { it->second.ptr, it->second.bytes };
+                    }
+                }
+            }
+            const size_t row_off = (size_t) ci;
+            std::map<std::string, mc_io_tensor> out_at;
+            if (ls.fused_ffn) {
+                void * mid_x_slice = offp(mb.attn_full.ptr, ((size_t) gr * (size_t) kLocal + row_off * (size_t) kChunk) * h_b);
+                out_at = {
+                    { "residual_out",     { sb.dummy_res.ptr,  c_res_b  } },
+                    { "next_pre",         { sb.dummy_pre.ptr,  c_pre_b  } },
+                    { "post",             { sb.dummy_post.ptr, c_pre_b  } },
+                    { "comb",             { sb.dummy_comb.ptr, c_comb_b } },
+                    { "partial",          { offp(mb.moe_partial.ptr, row_off * c_full_b), c_full_b } },
+                    { "mid_x_out",        { mid_x_slice, c_full_b } },
+                    { "ffn_residual_out", { offp(res_out,  row_off * c_res_b),  c_res_b  } },
+                    { "ffn_next_pre",     { offp(pre_out,  row_off * c_pre_b),  c_pre_b  } },
+                    { "ffn_post",         { offp(post_out, row_off * c_pre_b),  c_pre_b  } },
+                    { "ffn_comb",         { offp(comb_out, row_off * c_comb_b), c_comb_b } },
+                    { "swa",              { ka_p.layers[l].swa.ptr,       ka_p.layers[l].swa.bytes } },
+                    { "swa_scale",        { ka_p.layers[l].swa_scale.ptr, ka_p.layers[l].swa_scale.bytes } },
+                    { "tmp_q",            { sb.tmp_q_rep.ptr,             tq_b } },
+                };
+            } else {
+                out_at = {
+                    { "residual_out", { offp(mb.residual_alt.ptr, row_off * c_res_b),  c_res_b  } },
+                    { "next_pre",     { offp(mb.mhc_pre_b.ptr,    row_off * c_pre_b),  c_pre_b  } },
+                    { "partial",      { offp(mb.moe_partial.ptr,  row_off * c_full_b), c_full_b } },
+                    { "post",         { offp(mb.mhc_post_b.ptr,   row_off * c_pre_b),  c_pre_b  } },
+                    { "comb",         { offp(mb.mhc_comb_b.ptr,   row_off * c_comb_b), c_comb_b } },
+                    { "swa",          { ka_p.layers[l].swa.ptr,       ka_p.layers[l].swa.bytes } },
+                    { "swa_scale",    { ka_p.layers[l].swa_scale.ptr, ka_p.layers[l].swa_scale.bytes } },
+                    { "tmp_q",        { sb.tmp_q_rep.ptr,             tq_b } },
+                };
+            }
             if (ka_p.layers[l].main.ptr) {
-                out_at["selected"] = { offp(mb.selected.ptr, (size_t) ci * c_sel_b), c_sel_b };
-                out_at["blocks"]   = { offp(mb.blocks.ptr,   (size_t) ci * c_blk_b), c_blk_b };
+                out_at["selected"] = { offp(mb.selected.ptr, row_off * c_sel_b), c_sel_b };
+                out_at["blocks"]   = { offp(mb.blocks.ptr,   row_off * c_blk_b), c_blk_b };
             }
             if (fi >= 0) out_at["verify_carry"] = { mb.verify_carry[(size_t) fi].ptr, kChunk * DSV41_CARRY_ROW_BYTES };
             if (!dsv41_bind_named_io(*k_at, in_at, out_at, ls.attn_rep[ci], 0)) return false;
         }
 
-        // 3. sp4_mhc_ffn_prep_t512 (local 512 rows -> local residual + 5.24 MB mid_x in mb.tmp_x)
+        // 3. sp4_mhc_ffn_prep_t512 (skipped when ls.fused_ffn is active!)
         std::map<std::string, mc_io_tensor> in_fp = {
             { "residual",     { mb.residual_alt.ptr, kLocal * DSV41_HC_STREAMS * h_b } },
             { "incoming_pre", { mb.mhc_pre_b.ptr,    kLocal * DSV41_HC_STREAMS * sizeof(float) } },
@@ -755,32 +796,64 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
                 if (auto it = rw->moe[l].find(wn); it != rw->moe[l].end() && it->second.ptr) in_fp[wn] = { it->second.ptr, it->second.bytes };
             }
         }
+        const bool fast_ag = (rk.sp4_c2c_shift != nullptr) && !(std::getenv("GGML_AXERA_W9_FAST_AG") && std::getenv("GGML_AXERA_W9_FAST_AG")[0] == '0');
+        void * mid_x_dst = fast_ag ? offp(mb.attn_full.ptr, (size_t) gr * (size_t) kLocal * h_b) : mb.tmp_x.ptr;
         const std::map<std::string, mc_io_tensor> out_fp = {
             { "residual_out", { mb.residual.ptr,   kLocal * DSV41_HC_STREAMS * h_b } },
-            { "mid_x_out",    { mb.tmp_x.ptr,      kLocal * h_b } },
+            { "mid_x_out",    { mid_x_dst,         kLocal * h_b } },
             { "next_pre",     { mb.mhc_pre_a.ptr,  kLocal * DSV41_HC_STREAMS * sizeof(float) } },
             { "post",         { mb.mhc_post_a.ptr, kLocal * DSV41_HC_STREAMS * sizeof(float) } },
             { "comb",         { mb.mhc_comb_a.ptr, kLocal * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float) } },
         };
         if (!dsv41_bind_named_io(*rk.sp4_mhc_ffn_prep_512, in_fp, out_fp, ls.ffn_prep, 0)) return false;
 
-        // 4. Hardware NeuLink AllGather of mid_x (512 -> 2048 via zero-padded neulink_add_even_t2048)
+        // 4. Hardware NeuLink AllGather of mid_x (full 512->2048 + optional P13b sub1-only 256->1024)
         if (!bind_neulink_add_call(0, rk.neulink_add_even_2048, mb.attn_full.ptr, m_full_b, ls.mid_x_ag)) return false;
+        if (rk.neulink_ag_hi_even_2048) {
+            if (!bind_neulink_add_call(0, rk.neulink_ag_hi_even_2048, mb.attn_full.ptr, m_full_b, ls.mid_x_ag_hi)) return false;
+        }
 
-        // 5. P1 Cross-Expert T=2048 MoE (mhc=None, reads mid_x_full from mb.attn_full -> fused AR into mb.ar_recv)
+        // 5. SP4 T=2048 MoE + fused NeuLink ReduceScatter (odd parity):
+        //    - Pure EP4 mode: all 40L use EP4 kernel + rw->moe[l].
+        //    - Hybrid-CED mode: L0..L(N-1) use EP4 kernel + rw->moe_ep4_shadow[l]; L(N)..L39 use TP4 SP4 kernel + rw->moe[l].
         std::map<std::string, mc_io_tensor> in_m = {
             { "tmp_x", { mb.attn_full.ptr, m_full_b } },
             { "valid", { mb.valid_mask.ptr, kMacro  } },
         };
+        const bool use_ep4_shadow = (rw && !rw->moe_ep4_shadow[(size_t) l].empty());
+        const bool use_sp4_tp4    = (!use_ep4_shadow && moe_tp4_primary_ && rk.moe_macro_2048_sp4_tp4 != nullptr);
+        const mc_kernel_handle * k_moe_sp4 = use_sp4_tp4 ? rk.moe_macro_2048_sp4_tp4 : rk.moe_macro_2048_sp4;
         if (rw) {
             for (const auto & [wn, wb] : rw->moe[l]) if (wb.ptr) in_m[wn] = { wb.ptr, wb.bytes };
+            if (use_ep4_shadow) {
+                for (const auto & [wn, wb] : rw->moe_ep4_shadow[(size_t) l]) if (wb.ptr) in_m[wn] = { wb.ptr, wb.bytes };
+            }
         }
-        const std::map<std::string, mc_io_tensor> out_m = { { "partial", { mb.ar_recv.ptr, m_full_b } } };
-        if (!dsv41_bind_named_io(*rk.moe_macro_2048_sp4, in_m, out_m, ls.moe_sp4, 0)) return false;
+        const std::map<std::string, mc_io_tensor> out_m = {
+            { "partial", { mb.ar_recv.ptr, m_full_b } },
+        };
+        if (!dsv41_bind_named_io(*k_moe_sp4, in_m, out_m, ls.moe_sp4, 0)) return false;
+    }
+    if (rk.sp4_c2c_shift) {
+        bind_neulink_add_call(0, rk.sp4_c2c_shift, mb.attn_full.ptr, 56u * h_b, plan.c2c_shift);
+    }
+    if (rk.sp4_c2c_ag_320k) {
+        bind_neulink_add_call(0, rk.sp4_c2c_ag_320k, mb.attn_full.ptr, 128u * h_b, plan.c2c_ag_320k);
+    }
+    if (rk.sp4_c2c_r3_to_r0) {
+        bind_neulink_add_call(0, rk.sp4_c2c_r3_to_r0, mb.attn_full.ptr, 280u * h_b, plan.c2c_r3_to_r0);
     }
     plan.ready = true;
     if (gr == 0) {
-        std::fprintf(stderr, "[dsv41] Wave-8 P0 SP4 (2x256 Replicated 64-Head + P1 Cross-Expert MoE) ACTIVE\n");
+        int hybrid_n = 0;
+        if (rw) { for (int hl = 0; hl < DSV41_LAYERS; ++hl) if (!rw->moe_ep4_shadow[(size_t) hl].empty()) ++hybrid_n; }
+        std::fprintf(stderr, "[dsv41] Wave-9 SP4 (2x256 Replicated 64-Head + %s MoE, fused_ffn=%d, c2c_kv=%d, c2c_r3r0=%d, ag_hi=%d, ev_ring=%d) ACTIVE\n",
+                     hybrid_n > 0 ? "Hybrid-CED(EP4+TP4)" : "EP4",
+                     plan.layers[0].fused_ffn ? 1 : 0,
+                     (plan.c2c_shift.handle && plan.c2c_ag_320k.handle) ? 1 : 0,
+                     plan.c2c_r3_to_r0.handle ? 1 : 0,
+                     plan.layers[0].mid_x_ag_hi.handle ? 1 : 0,
+                     rt_.overlap_event_ring_size(0));
         std::fflush(stderr);
     }
     return true;
@@ -791,7 +864,8 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
                                                              uint16_t *                    shm_emb_2048,
                                                              int                           context_len,
                                                              bool                          ced_enc_only,
-                                                             const std::function<void()> & barrier) {
+                                                             const std::function<void()> & barrier,
+                                                             int                           sp4_flags) {
     if (!sp4_prefill_2048_ready() || !shm_emb_2048) return false;
     if (sp4_2048_plans_.empty() || !sp4_2048_plans_[0].ready) {
         if (!build_sp4_2048_exec_plan()) return false;
@@ -811,66 +885,98 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     rt_.bind_thread(0);
     ensure_rope_tables(std::max(context_len, start_pos + kMacro) + 64);
 
-    // 1. Upload ONLY this rank's 512-row embeddings + L00 mHC + 2x256 chunk metadata
-    std::vector<uint16_t> res4((size_t) kLocal * DSV41_HC_STREAMS * h);
-    for (int t = 0; t < kLocal; ++t) {
-        const uint16_t * src = shm_emb_2048 + (size_t) (gr * kLocal + t) * h;
-        for (int s = 0; s < DSV41_HC_STREAMS; ++s) {
-            std::memcpy(res4.data() + ((size_t) t * DSV41_HC_STREAMS + (size_t) s) * h, src, h_b);
+    // 1. Upload ONLY this rank's 512-row embeddings + L00 mHC + 2x256 chunk metadata (0 hot-path heap allocs!)
+    thread_local std::vector<uint16_t> tl_res4;
+    thread_local std::vector<float>    tl_z_post, tl_i_pre, tl_i_comb;
+    if (tl_res4.size() != (size_t) kLocal * DSV41_HC_STREAMS * h) {
+        tl_res4.resize((size_t) kLocal * DSV41_HC_STREAMS * h);
+        tl_z_post.assign((size_t) kLocal * DSV41_HC_STREAMS, 0.0f);
+        tl_i_pre.assign((size_t) kLocal * DSV41_HC_STREAMS, 0.0f);
+        tl_i_comb.assign((size_t) kLocal * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
+        for (int t = 0; t < kLocal; ++t) {
+            tl_i_pre[(size_t) t * DSV41_HC_STREAMS] = 1.0f;
+            for (int d = 0; d < DSV41_HC_STREAMS; ++d) {
+                tl_i_comb[((size_t) t * DSV41_HC_STREAMS + (size_t) d) * DSV41_HC_STREAMS + (size_t) d] = 1.0f;
+            }
         }
     }
-    std::vector<uint16_t> z_br((size_t) kLocal * h, 0);
-    std::vector<float>    z_post((size_t) kLocal * DSV41_HC_STREAMS, 0.0f);
-    std::vector<float>    i_pre((size_t) kLocal * DSV41_HC_STREAMS, 0.0f);
-    std::vector<float>    i_comb((size_t) kLocal * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
     for (int t = 0; t < kLocal; ++t) {
-        i_pre[(size_t) t * DSV41_HC_STREAMS] = 1.0f;
-        for (int d = 0; d < DSV41_HC_STREAMS; ++d) i_comb[((size_t) t * DSV41_HC_STREAMS + (size_t) d) * DSV41_HC_STREAMS + (size_t) d] = 1.0f;
+        const uint16_t * src = shm_emb_2048 + (size_t) (gr * kLocal + t) * h;
+        uint16_t *       dst = tl_res4.data() + (size_t) t * DSV41_HC_STREAMS * h;
+        for (int s = 0; s < DSV41_HC_STREAMS; ++s) {
+            std::memcpy(dst + (size_t) s * h, src, h_b);
+        }
     }
-    rt_.memcpy_h2d(0, mb.residual.ptr, res4.data(), res4.size() * sizeof(uint16_t), false);
-    rt_.memcpy_h2d(0, static_cast<uint8_t *>(mb.ar_recv.ptr) + (size_t) gr * (size_t) kLocal * h_b, z_br.data(), z_br.size() * sizeof(uint16_t), false);
-    rt_.memcpy_h2d(0, mb.mhc_post_a.ptr, z_post.data(), z_post.size() * sizeof(float), false);
-    rt_.memcpy_h2d(0, mb.mhc_pre_a.ptr,  i_pre.data(),  i_pre.size() * sizeof(float), false);
-    rt_.memcpy_h2d(0, mb.mhc_comb_a.ptr, i_comb.data(), i_comb.size() * sizeof(float), false);
+    const bool fast_ag_run  = (plan.c2c_shift.handle != nullptr) && !(std::getenv("GGML_AXERA_W9_FAST_AG") && std::getenv("GGML_AXERA_W9_FAST_AG")[0] == '0');
+    const bool use_c2c_kv   = fast_ag_run && plan.c2c_shift.handle && plan.c2c_ag_320k.handle;
+    const bool sp4_is_first = ((sp4_flags & 1) != 0);
+    const bool sp4_is_last  = ((sp4_flags & 2) != 0);
+    const int  n_valid      = ((sp4_flags >> 8) > 0) ? std::clamp(sp4_flags >> 8, kChunk, kMacro) : kMacro;
+    const int  last_gr      = std::clamp((n_valid - 1) / kLocal, 0, 3);
+    const bool step1_async  = use_c2c_kv && cfg_.async_stream;
 
+    if (n_valid != sp4_last_valid_mask_) {
+        std::vector<uint8_t> vm((size_t) kMacro, 0u);
+        std::fill(vm.begin(), vm.begin() + n_valid, 1u);
+        rt_.memcpy_h2d(0, mb.valid_mask.ptr, vm.data(), vm.size(), /*async=*/false);
+        sp4_last_valid_mask_ = n_valid;
+    }
+
+    rt_.memcpy_h2d(0, mb.residual.ptr, tl_res4.data(), tl_res4.size() * sizeof(uint16_t), step1_async);
+    rt_.memcpy_d2d(0, static_cast<uint8_t *>(mb.ar_recv.ptr) + (size_t) gr * (size_t) kLocal * h_b, sb.zero_512.ptr, (size_t) kLocal * h_b, step1_async);
+    rt_.memcpy_h2d(0, mb.mhc_post_a.ptr, tl_z_post.data(), tl_z_post.size() * sizeof(float), step1_async);
+    rt_.memcpy_h2d(0, mb.mhc_pre_a.ptr,  tl_i_pre.data(),  tl_i_pre.size() * sizeof(float), step1_async);
+    rt_.memcpy_h2d(0, mb.mhc_comb_a.ptr, tl_i_comb.data(), tl_i_comb.size() * sizeof(float), step1_async);
+
+    int c_valid[2] = {
+        std::clamp(n_valid - (2 * gr + 0) * kChunk, 0, kChunk),
+        std::clamp(n_valid - (2 * gr + 1) * kChunk, 0, kChunk),
+    };
+    thread_local std::array<dsv41_batched_attn_meta, 2> tl_meta{};
+    thread_local std::array<std::array<std::vector<float>, 3>, 2> tl_hcos, tl_hsin, tl_hcc, tl_hcs;
     for (int ci = 0; ci < 2; ++ci) {
         const int gc = 2 * gr + ci;
-        const std::vector<dsv41_batched_seq_item> it = { { sl, start_pos + gc * kChunk, kChunk, 0 } };
-        const auto meta = dsv41_build_batched_attn_meta(it, kChunk, context_len, kv_max_b, true, ka_p.total_slots);
+        const std::vector<dsv41_batched_seq_item> it = { { sl, start_pos + gc * kChunk, c_valid[ci], 0 } };
+        tl_meta[(size_t) ci] = dsv41_build_batched_attn_meta(it, kChunk, context_len, kv_max_b, true, ka_p.total_slots);
+        const auto & meta = tl_meta[(size_t) ci];
         for (int ratio = 0; ratio <= 2; ++ratio) {
             auto & mr = mb.meta_chunks[(size_t) gc][(size_t) ratio];
-            std::vector<float> hcos(kChunk * 32u), hsin(kChunk * 32u);
+            auto & hcos = tl_hcos[(size_t) ci][(size_t) ratio];
+            auto & hsin = tl_hsin[(size_t) ci][(size_t) ratio];
+            hcos.resize(kChunk * 32u); hsin.resize(kChunk * 32u);
             for (int t = 0; t < kChunk; ++t) {
                 const int p = std::clamp(meta.positions[(size_t) t], 0, rope_max_pos_ - 1);
                 std::memcpy(hcos.data() + (size_t) t * 32u, rope_cos_tbl_[(size_t) ratio].data() + (size_t) p * 32u, 32u * sizeof(float));
                 std::memcpy(hsin.data() + (size_t) t * 32u, rope_sin_tbl_[(size_t) ratio].data() + (size_t) p * 32u, 32u * sizeof(float));
             }
-            rt_.memcpy_h2d(0, mr.positions.ptr,      meta.positions.data(),      meta.positions.size() * sizeof(int32_t), false);
-            rt_.memcpy_h2d(0, mr.swa_base.ptr,       meta.swa_base.data(),       meta.swa_base.size() * sizeof(int32_t), false);
-            rt_.memcpy_h2d(0, mr.swa_write_dest.ptr, meta.swa_write_dest.data(), meta.swa_write_dest.size() * sizeof(int32_t), false);
-            rt_.memcpy_h2d(0, mr.cos.ptr,            hcos.data(),                hcos.size() * sizeof(float), false);
-            rt_.memcpy_h2d(0, mr.sin.ptr,            hsin.data(),                hsin.size() * sizeof(float), false);
+            rt_.memcpy_h2d(0, mr.positions.ptr,      meta.positions.data(),      meta.positions.size() * sizeof(int32_t), step1_async);
+            rt_.memcpy_h2d(0, mr.swa_base.ptr,       meta.swa_base.data(),       meta.swa_base.size() * sizeof(int32_t), step1_async);
+            rt_.memcpy_h2d(0, mr.swa_write_dest.ptr, meta.swa_write_dest.data(), meta.swa_write_dest.size() * sizeof(int32_t), step1_async);
+            rt_.memcpy_h2d(0, mr.cos.ptr,            hcos.data(),                hcos.size() * sizeof(float), step1_async);
+            rt_.memcpy_h2d(0, mr.sin.ptr,            hsin.data(),                hsin.size() * sizeof(float), step1_async);
             if (ratio > 0) {
                 const auto & rm = meta.ratio_meta[(size_t) ratio];
-                std::vector<float> hcc((size_t) rm.n_pairs * 32u), hcs((size_t) rm.n_pairs * 32u);
+                auto & hcc = tl_hcc[(size_t) ci][(size_t) ratio];
+                auto & hcs = tl_hcs[(size_t) ci][(size_t) ratio];
+                hcc.resize((size_t) rm.n_pairs * 32u); hcs.resize((size_t) rm.n_pairs * 32u);
                 for (int m = 0; m < rm.n_pairs; ++m) {
                     const int cp = std::clamp(rm.pair_rope_pos[(size_t) m], 0, rope_max_pos_ - 1);
                     std::memcpy(hcc.data() + (size_t) m * 32u, rope_cos_tbl_[(size_t) ratio].data() + (size_t) cp * 32u, 32u * sizeof(float));
                     std::memcpy(hcs.data() + (size_t) m * 32u, rope_sin_tbl_[(size_t) ratio].data() + (size_t) cp * 32u, 32u * sizeof(float));
                 }
-                rt_.memcpy_h2d(0, mr.main_base.ptr,       rm.main_base.data(),       rm.main_base.size() * sizeof(int32_t), false);
-                rt_.memcpy_h2d(0, mr.valid_lengths.ptr,   rm.valid_lengths.data(),   rm.valid_lengths.size() * sizeof(int32_t), false);
-                rt_.memcpy_h2d(0, mr.block_counts.ptr,    rm.block_counts.data(),    rm.block_counts.size() * sizeof(int32_t), false);
-                rt_.memcpy_h2d(0, mr.pair_a_idx.ptr,      rm.pair_a_idx.data(),      rm.pair_a_idx.size() * sizeof(int32_t), false);
-                rt_.memcpy_h2d(0, mr.pair_b_idx.ptr,      rm.pair_b_idx.data(),      rm.pair_b_idx.size() * sizeof(int32_t), false);
-                rt_.memcpy_h2d(0, mr.main_write_dest.ptr, rm.main_write_dest.data(), rm.main_write_dest.size() * sizeof(int32_t), false);
-                rt_.memcpy_h2d(0, mr.ccos.ptr,            hcc.data(),                hcc.size() * sizeof(float), false);
-                rt_.memcpy_h2d(0, mr.csin.ptr,            hcs.data(),                hcs.size() * sizeof(float), false);
+                rt_.memcpy_h2d(0, mr.main_base.ptr,       rm.main_base.data(),       rm.main_base.size() * sizeof(int32_t), step1_async);
+                rt_.memcpy_h2d(0, mr.valid_lengths.ptr,   rm.valid_lengths.data(),   rm.valid_lengths.size() * sizeof(int32_t), step1_async);
+                if (!ced_enc_only) rt_.memcpy_h2d(0, mr.block_counts.ptr, rm.block_counts.data(), rm.block_counts.size() * sizeof(int32_t), step1_async);
+                rt_.memcpy_h2d(0, mr.pair_a_idx.ptr,      rm.pair_a_idx.data(),      rm.pair_a_idx.size() * sizeof(int32_t), step1_async);
+                rt_.memcpy_h2d(0, mr.pair_b_idx.ptr,      rm.pair_b_idx.data(),      rm.pair_b_idx.size() * sizeof(int32_t), step1_async);
+                rt_.memcpy_h2d(0, mr.main_write_dest.ptr, rm.main_write_dest.data(), rm.main_write_dest.size() * sizeof(int32_t), step1_async);
+                rt_.memcpy_h2d(0, mr.ccos.ptr,            hcc.data(),                hcc.size() * sizeof(float), step1_async);
+                rt_.memcpy_h2d(0, mr.csin.ptr,            hcs.data(),                hcs.size() * sizeof(float), step1_async);
             }
         }
     }
-    // Wait until all 4 ranks finish reading shm_emb_2048 before reusing it as SP4 halo/KV scratch!
-    barrier();
+    // Wait until all 4 ranks finish reading shm_emb_2048 ONLY if shm_u8 will be reused as Host scratch!
+    if (!use_c2c_kv || sp4_is_last || !ced_enc_only) barrier();
 
     auto sync_swa_shadow = [&](bool to_shadow) {
         if (!ka_p.allocated || !ka_p.sb_swa_scale[0].ptr) return;
@@ -885,7 +991,7 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
             }
         }
     };
-    sync_swa_shadow(true);
+    if (sp4_is_first) sync_swa_shadow(true);
 
     auto run_k = [&](const dsv41_kernel_call & kc) -> bool {
         return rt_.execute_raw(*kc.handle, kc.group, kc.inputs.data(), kc.inputs.size(),
@@ -895,115 +1001,252 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     // Copy full 256-row SWA ring from rank r's cB -> rank r+1 so ANY even start_pos (e.g. prefix cache hit) wraps cleanly!
     const size_t halo_kv_b    = 256u * 512u, halo_sc_b = 256u * 16u, halo_tot = halo_kv_b + halo_sc_b;
     const int    n_run_l      = ced_enc_only ? 21 : DSV41_LAYERS;
-
+    bool         used_overlap_ag = false;
     for (int l = 0; l < n_run_l; ++l) {
         const auto &           ls     = plan.layers[(size_t) l];
         const dsv41_layer_spec lspec  = dsv41_describe_layer(l);
         const bool             is_src = (lspec.mode == dsv41_layer_mode::FULL || lspec.mode == dsv41_layer_mode::PUBLISH);
         const bool             ced_l20 = (ced_enc_only && l == 20);
 
-        // 2a. KV Pre-Pass + SHM Halo / Source AllGather
-        if (is_src) {
-            if (!run_k(ls.kv_append[0]) || !run_k(ls.kv_append[1]) || !rt_.sync(0)) return false;
-            const int    cap_seq = dsv41_kv_pool_capacity(context_len, kv_max_b, lspec.ratio);
-            const int    nr_rank = kLocal / lspec.ratio;  // 256 for ratio=2, 512 for ratio=1
-            const size_t m_b = (size_t) nr_rank * 256u, ms_b = (size_t) nr_rank * 32u;
-            const size_t i_b = (size_t) nr_rank * 64u,  is_b = (size_t) nr_rank * 4u;
-            const size_t per_r = m_b + ms_b + i_b + is_b + halo_tot;
-            const size_t r0 = (size_t) sl * (size_t) cap_seq + (size_t) ((start_pos + gr * kLocal) / lspec.ratio);
-            uint8_t * my_s = shm_u8 + (size_t) gr * per_r;
-            rt_.memcpy_d2h(0, my_s,                       static_cast<uint8_t *>(ka_p.layers[l].main.ptr)        + r0 * 256u, m_b,  false);
-            rt_.memcpy_d2h(0, my_s + m_b,                 static_cast<uint8_t *>(ka_p.layers[l].main_scale.ptr)  + r0 * 32u,  ms_b, false);
-            rt_.memcpy_d2h(0, my_s + m_b + ms_b,          static_cast<uint8_t *>(ka_p.layers[l].index.ptr)       + r0 * 64u,  i_b,  false);
-            rt_.memcpy_d2h(0, my_s + m_b + ms_b + i_b,    static_cast<uint8_t *>(ka_p.layers[l].index_scale.ptr) + r0 * 4u,   is_b, false);
-            if (!ced_l20 && gr < 3) {
-                uint8_t * hs = my_s + m_b + ms_b + i_b + is_b;
-                rt_.memcpy_d2h(0, hs,             static_cast<uint8_t *>(sb.swa_scratch.ptr)       + swa_slot_off * 512u, halo_kv_b, false);
-                rt_.memcpy_d2h(0, hs + halo_kv_b, static_cast<uint8_t *>(sb.swa_scale_scratch.ptr) + swa_slot_off * 16u,  halo_sc_b, false);
+        // 2a. KV Pre-Pass + NeuLink C2C (0 PCIe, 0 CPU sync/barrier!) or Host SHM fallback
+        if (use_c2c_kv) {
+            constexpr size_t kShiftHalfB = 14u * 5120u * 2u;  // 143,360 B (>= 135,168 B)
+            constexpr size_t kAgRankB    = 32u * 5120u * 2u;  // 327,680 B (>= 317,440 B)
+            uint8_t * sym_u8 = static_cast<uint8_t *>(mb.attn_full.ptr);
+            const bool a_d2d = cfg_.async_stream;
+            if (is_src) {
+                if (c_valid[0] > 0 && !run_k(ls.kv_append[0])) return false;
+                if (c_valid[1] > 0 && !run_k(ls.kv_append[1])) return false;
+                const int    cap_seq  = dsv41_kv_pool_capacity(context_len, kv_max_b, lspec.ratio);
+                const int    nr_full  = kLocal / lspec.ratio;
+                const size_t m_b = (size_t) nr_full * 256u, ms_b = (size_t) nr_full * 32u;
+                const size_t i_b = (size_t) nr_full * 64u,  is_b = (size_t) nr_full * 4u;
+                const int    my_valid = c_valid[0] + c_valid[1];
+                uint8_t *    my_s     = sym_u8 + (size_t) gr * kAgRankB;
+                if (my_valid > 0) {
+                    const int    nr_my = my_valid / lspec.ratio;
+                    const size_t r0    = (size_t) sl * (size_t) cap_seq + (size_t) ((start_pos + gr * kLocal) / lspec.ratio);
+                    rt_.memcpy_d2d(0, my_s,                    static_cast<uint8_t *>(ka_p.layers[l].main.ptr)        + r0 * 256u, (size_t) nr_my * 256u, a_d2d);
+                    rt_.memcpy_d2d(0, my_s + m_b,              static_cast<uint8_t *>(ka_p.layers[l].main_scale.ptr)  + r0 * 32u,  (size_t) nr_my * 32u,  a_d2d);
+                    rt_.memcpy_d2d(0, my_s + m_b + ms_b,       static_cast<uint8_t *>(ka_p.layers[l].index.ptr)       + r0 * 64u,  (size_t) nr_my * 64u,  a_d2d);
+                    rt_.memcpy_d2d(0, my_s + m_b + ms_b + i_b, static_cast<uint8_t *>(ka_p.layers[l].index_scale.ptr) + r0 * 4u,   (size_t) nr_my * 4u,   a_d2d);
+                }
+                if (!ced_l20 && gr < last_gr) {
+                    uint8_t * hs = my_s + m_b + ms_b + i_b + is_b;
+                    rt_.memcpy_d2d(0, hs,             static_cast<uint8_t *>(sb.swa_scratch.ptr)       + swa_slot_off * 512u, halo_kv_b, a_d2d);
+                    rt_.memcpy_d2d(0, hs + halo_kv_b, static_cast<uint8_t *>(sb.swa_scale_scratch.ptr) + swa_slot_off * 16u,  halo_sc_b, a_d2d);
+                }
+                if (!run_k(plan.c2c_ag_320k)) return false;
+                for (int pr = 0; pr < 4; ++pr) {
+                    if (pr == gr) continue;
+                    const int pr_valid = std::clamp(n_valid - pr * kLocal, 0, kLocal);
+                    if (pr_valid <= 0) continue;
+                    const int    nr_pr = pr_valid / lspec.ratio;
+                    const size_t pr0   = (size_t) sl * (size_t) cap_seq + (size_t) ((start_pos + pr * kLocal) / lspec.ratio);
+                    const uint8_t * ps = sym_u8 + (size_t) pr * kAgRankB;
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].main.ptr)        + pr0 * 256u, ps,                    (size_t) nr_pr * 256u, a_d2d);
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].main_scale.ptr)  + pr0 * 32u,  ps + m_b,              (size_t) nr_pr * 32u,  a_d2d);
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].index.ptr)       + pr0 * 64u,  ps + m_b + ms_b,       (size_t) nr_pr * 64u,  a_d2d);
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].index_scale.ptr) + pr0 * 4u,   ps + m_b + ms_b + i_b, (size_t) nr_pr * 4u,   a_d2d);
+                }
+                if (!ced_l20 && gr > 0 && gr <= last_gr) {
+                    const uint8_t * hs = sym_u8 + (size_t) (gr - 1) * kAgRankB + m_b + ms_b + i_b + is_b;
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, hs,             halo_kv_b, a_d2d);
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  hs + halo_kv_b, halo_sc_b, a_d2d);
+                }
+                if (ced_l20) break;
+            } else {
+                if (gr < last_gr) {
+                    if (!run_k(ls.kv_append[1])) return false;
+                    uint8_t * tx = sym_u8 + (size_t) gr * kShiftHalfB;
+                    rt_.memcpy_d2d(0, tx,             static_cast<uint8_t *>(sb.swa_scratch.ptr)       + swa_slot_off * 512u, halo_kv_b, a_d2d);
+                    rt_.memcpy_d2d(0, tx + halo_kv_b, static_cast<uint8_t *>(sb.swa_scale_scratch.ptr) + swa_slot_off * 16u,  halo_sc_b, a_d2d);
+                }
+                if (!run_k(plan.c2c_shift)) return false;
+                if (gr > 0 && gr <= last_gr) {
+                    const uint8_t * rx = sym_u8 + (size_t) (gr - 1) * kShiftHalfB;
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, rx,             halo_kv_b, a_d2d);
+                    rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  rx + halo_kv_b, halo_sc_b, a_d2d);
+                }
             }
-            barrier();
-            for (int pr = 0; pr < 4; ++pr) {
-                if (pr == gr) continue;
-                const size_t pr0 = (size_t) sl * (size_t) cap_seq + (size_t) ((start_pos + pr * kLocal) / lspec.ratio);
-                const uint8_t * ps = shm_u8 + (size_t) pr * per_r;
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].main.ptr)        + pr0 * 256u, ps,                    m_b,  false);
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].main_scale.ptr)  + pr0 * 32u,  ps + m_b,              ms_b, false);
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].index.ptr)       + pr0 * 64u,  ps + m_b + ms_b,       i_b,  false);
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].index_scale.ptr) + pr0 * 4u,   ps + m_b + ms_b + i_b, is_b, false);
-            }
-            if (!ced_l20 && gr > 0) {
-                const uint8_t * hs = shm_u8 + (size_t) (gr - 1) * per_r + m_b + ms_b + i_b + is_b;
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, hs,             halo_kv_b, false);
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  hs + halo_kv_b, halo_sc_b, false);
-            }
-            if (ced_l20) break;  // CED 20L early exit: L20 KV populated across all 4 chips!
         } else {
-            if (gr < 3) {
-                if (!run_k(ls.kv_append[1]) || !rt_.sync(0)) return false;
-                uint8_t * hs = shm_u8 + (size_t) gr * halo_tot;
-                rt_.memcpy_d2h(0, hs,             static_cast<uint8_t *>(sb.swa_scratch.ptr)       + swa_slot_off * 512u, halo_kv_b, false);
-                rt_.memcpy_d2h(0, hs + halo_kv_b, static_cast<uint8_t *>(sb.swa_scale_scratch.ptr) + swa_slot_off * 16u,  halo_sc_b, false);
-            }
-            barrier();
-            if (gr > 0) {
-                const uint8_t * hs = shm_u8 + (size_t) (gr - 1) * halo_tot;
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, hs,             halo_kv_b, false);
-                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  hs + halo_kv_b, halo_sc_b, false);
+            constexpr bool async_shm = false;
+            if (is_src) {
+                if (!run_k(ls.kv_append[0]) || !run_k(ls.kv_append[1])) return false;
+                if (!async_shm && !rt_.sync(0)) return false;
+                const int    cap_seq = dsv41_kv_pool_capacity(context_len, kv_max_b, lspec.ratio);
+                const int    nr_rank = kLocal / lspec.ratio;
+                const size_t m_b = (size_t) nr_rank * 256u, ms_b = (size_t) nr_rank * 32u;
+                const size_t i_b = (size_t) nr_rank * 64u,  is_b = (size_t) nr_rank * 4u;
+                const size_t per_r = m_b + ms_b + i_b + is_b + halo_tot;
+                const size_t r0 = (size_t) sl * (size_t) cap_seq + (size_t) ((start_pos + gr * kLocal) / lspec.ratio);
+                uint8_t * my_s = shm_u8 + (size_t) gr * per_r;
+                rt_.memcpy_d2h(0, my_s,                       static_cast<uint8_t *>(ka_p.layers[l].main.ptr)        + r0 * 256u, m_b,  async_shm);
+                rt_.memcpy_d2h(0, my_s + m_b,                 static_cast<uint8_t *>(ka_p.layers[l].main_scale.ptr)  + r0 * 32u,  ms_b, async_shm);
+                rt_.memcpy_d2h(0, my_s + m_b + ms_b,          static_cast<uint8_t *>(ka_p.layers[l].index.ptr)       + r0 * 64u,  i_b,  async_shm);
+                rt_.memcpy_d2h(0, my_s + m_b + ms_b + i_b,    static_cast<uint8_t *>(ka_p.layers[l].index_scale.ptr) + r0 * 4u,   is_b, async_shm);
+                if (!ced_l20 && gr < 3) {
+                    uint8_t * hs = my_s + m_b + ms_b + i_b + is_b;
+                    rt_.memcpy_d2h(0, hs,             static_cast<uint8_t *>(sb.swa_scratch.ptr)       + swa_slot_off * 512u, halo_kv_b, async_shm);
+                    rt_.memcpy_d2h(0, hs + halo_kv_b, static_cast<uint8_t *>(sb.swa_scale_scratch.ptr) + swa_slot_off * 16u,  halo_sc_b, async_shm);
+                }
+                if (async_shm && !rt_.sync(0)) return false;
+                barrier();
+                for (int pr = 0; pr < 4; ++pr) {
+                    if (pr == gr) continue;
+                    const size_t pr0 = (size_t) sl * (size_t) cap_seq + (size_t) ((start_pos + pr * kLocal) / lspec.ratio);
+                    const uint8_t * ps = shm_u8 + (size_t) pr * per_r;
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].main.ptr)        + pr0 * 256u, ps,                    m_b,  async_shm);
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].main_scale.ptr)  + pr0 * 32u,  ps + m_b,              ms_b, async_shm);
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].index.ptr)       + pr0 * 64u,  ps + m_b + ms_b,       i_b,  async_shm);
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].index_scale.ptr) + pr0 * 4u,   ps + m_b + ms_b + i_b, is_b, async_shm);
+                }
+                if (!ced_l20 && gr > 0) {
+                    const uint8_t * hs = shm_u8 + (size_t) (gr - 1) * per_r + m_b + ms_b + i_b + is_b;
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, hs,             halo_kv_b, async_shm);
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  hs + halo_kv_b, halo_sc_b, async_shm);
+                }
+                if (async_shm && ced_l20 && !rt_.sync(0)) return false;
+                if (ced_l20) break;
+            } else {
+                if (gr < 3) {
+                    if (!run_k(ls.kv_append[1])) return false;
+                    if (!async_shm && !rt_.sync(0)) return false;
+                    uint8_t * hs = shm_u8 + (size_t) gr * halo_tot;
+                    rt_.memcpy_d2h(0, hs,             static_cast<uint8_t *>(sb.swa_scratch.ptr)       + swa_slot_off * 512u, halo_kv_b, async_shm);
+                    rt_.memcpy_d2h(0, hs + halo_kv_b, static_cast<uint8_t *>(sb.swa_scale_scratch.ptr) + swa_slot_off * 16u,  halo_sc_b, async_shm);
+                    if (async_shm && !rt_.sync(0)) return false;
+                }
+                barrier();
+                if (gr > 0) {
+                    const uint8_t * hs = shm_u8 + (size_t) (gr - 1) * halo_tot;
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, hs,             halo_kv_b, async_shm);
+                    rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  hs + halo_kv_b, halo_sc_b, async_shm);
+                }
             }
         }
 
-        // 2b. Replicated 64-Head Attention (2x256, 0 Attn AllReduce!) + Local 512-row FFN Prep
-        if (!run_k(ls.attn_rep[0]) || !run_k(ls.attn_rep[1]) || !run_k(ls.ffn_prep)) return false;
-        // Hardware Invariant I6: fence NPU compute + sync all 4 ranks before writing symmetric mb.attn_full!
-        if (cfg_.async_stream && !rt_.sync(0)) return false;
-        barrier();
-
-        // 2c. Hardware NeuLink AllGather of mid_x (512 -> 2048) + P1 Cross-Expert T=2048 MoE (fused AR)
-        const size_t slice_b = (size_t) kLocal * h_b;
-        for (int s = 0; s < 4; ++s) {
-            void * dst = static_cast<uint8_t *>(mb.attn_full.ptr) + (size_t) s * slice_b;
-            const void * src = (s == gr) ? mb.tmp_x.ptr : sb.zero_512.ptr;
-            if (!rt_.memcpy_d2d(0, dst, src, slice_b, /*async=*/false)) return false;
+        // 2b/2c. Wave-9 P13 Dual-Stream Overlap: hide sub0 C2C AllGather behind sub1 NPU Attention!
+        const bool overlap_ag =
+            fast_ag_run && use_c2c_kv && ls.fused_ffn && cfg_.async_stream &&
+            rt_.shmem_comm_overlap_ready() &&
+            (std::getenv("GGML_AXERA_W9_OVERLAP_AG") && std::getenv("GGML_AXERA_W9_OVERLAP_AG")[0] == '1');
+        if (overlap_ag) {
+            used_overlap_ag = true;
+            const int ring_n = std::max(1, rt_.overlap_event_ring_size(0));
+            // Never reuse an AXCL event while its prior async record is still in-flight (avoids 0x80315670).
+            if (l > 0 && (l % ring_n) == 0) {
+                if (!rt_.sync(0) || !rt_.sync_comm(0)) return false;
+            }
+            const bool use_ag_hi = (ls.mid_x_ag_hi.handle != nullptr);
+            // Submit sub0 Attn -> record event -> launch sub0 C2C AG on comm_stream -> run sub1 Attn concurrently!
+            if (!run_k(ls.attn_rep[0])) return false;
+            if (!rt_.record_compute_event_slot(0, l) || !rt_.wait_compute_on_comm_slot(0, l)) return false;
+            if (!rt_.shmem_sp4_allgather_half_on_comm(0, gr, l, /*half_idx=*/0, /*reset_odd_npu_sigs=*/!use_ag_hi)) return false;
+            if (!run_k(ls.attn_rep[1])) return false;
+            if (use_ag_hi) {
+                // P13b: sub0 is hidden behind sub1 Attn; sub1 runs as a single 0-gap fused 2-stream NPU AG (resets odd 4..7)!
+                if (!rt_.record_comm_event_slot(0, l) || !rt_.wait_comm_on_compute_slot(0, l)) return false;
+                if (!run_k(ls.mid_x_ag_hi)) return false;
+            } else {
+                if (!rt_.record_compute_event2_slot(0, l) || !rt_.wait_compute_on_comm2_slot(0, l)) return false;
+                if (!rt_.shmem_sp4_allgather_half_on_comm(0, gr, l, /*half_idx=*/1, /*reset_odd_npu_sigs=*/false)) return false;
+                if (!rt_.record_comm_event_slot(0, l) || !rt_.wait_comm_on_compute_slot(0, l)) return false;
+            }
+            if (!run_k(ls.moe_sp4)) return false;
+        } else {
+            // Standard serial 2x256 Attn + mid_x AllGather + EP4/Hybrid MoE
+            if (!run_k(ls.attn_rep[0]) || !run_k(ls.attn_rep[1])) return false;
+            if (!ls.fused_ffn && !run_k(ls.ffn_prep)) return false;
+            if (!use_c2c_kv) {
+                if (cfg_.async_stream && !rt_.sync(0)) return false;
+                barrier();
+            }
+            if (!fast_ag_run) {
+                const size_t slice_b = (size_t) kLocal * h_b;
+                for (int s = 0; s < 4; ++s) {
+                    void * dst = static_cast<uint8_t *>(mb.attn_full.ptr) + (size_t) s * slice_b;
+                    const void * src = (s == gr) ? mb.tmp_x.ptr : sb.zero_512.ptr;
+                    if (!rt_.memcpy_d2d(0, dst, src, slice_b, /*async=*/false)) return false;
+                }
+                barrier();
+            }
+            if (!run_k(ls.mid_x_ag) || !run_k(ls.moe_sp4)) return false;
         }
-        barrier();
-        if (!run_k(ls.mid_x_ag) || !run_k(ls.moe_sp4)) return false;
-        if (cfg_.async_stream && !rt_.sync(0)) return false;
+        if (!use_c2c_kv && cfg_.async_stream && !rt_.sync(0)) return false;
     }
 
-    // 3. Wait for all 4 ranks to finish reading L20 KV from shm_u8 before Rank 3 reuses shm_u8!
-    barrier();
-    // Broadcast Rank 3's final 256 SWA rows & verify_carry to Ranks 0..2 (100% identical 4-chip KV!)
+    // 3. End-of-chunk SWA halo transfer: pure NeuLink C2C 3->0 on non-last 20L chunks, else Host SHM broadcast
     const int    n_bcast_l = ced_enc_only ? 20 : DSV41_LAYERS;
     const size_t full_swa  = 256u * 512u, full_sc = 256u * 16u, per_l = full_swa + full_sc;
     const size_t carry_off = (size_t) n_bcast_l * per_l;
-    if (gr == 3) {
-        for (int l = 0; l < n_bcast_l; ++l) {
-            uint8_t * dst = shm_u8 + (size_t) l * per_l;
-            rt_.memcpy_d2h(0, dst,            static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, full_swa, false);
-            rt_.memcpy_d2h(0, dst + full_swa, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  full_sc,  false);
+    const bool   use_c2c_end = use_c2c_kv && !sp4_is_last && ced_enc_only && (plan.c2c_r3_to_r0.handle != nullptr);
+    if (use_c2c_end) {
+        constexpr size_t kLayerStrideB = 14u * 5120u * 2u;  // 143,360 B per layer (20L = 2,867,200 B)
+        uint8_t * sym_u8 = static_cast<uint8_t *>(mb.attn_full.ptr);
+        const bool a_d2d = cfg_.async_stream;
+        if (gr == 3) {
+            for (int l = 0; l < 20; ++l) {
+                uint8_t * dst = sym_u8 + (size_t) l * kLayerStrideB;
+                rt_.memcpy_d2d(0, dst,            static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, full_swa, a_d2d);
+                rt_.memcpy_d2d(0, dst + full_swa, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  full_sc,  a_d2d);
+            }
         }
-        for (int fi = 0; fi < 3; ++fi) {
-            const uint8_t * src = static_cast<const uint8_t *>(mb.verify_carry[(size_t) fi].ptr) + 255u * DSV41_CARRY_ROW_BYTES;
-            rt_.memcpy_d2h(0, shm_u8 + carry_off + (size_t) fi * DSV41_CARRY_ROW_BYTES, src, DSV41_CARRY_ROW_BYTES, false);
+        if (!run_k(plan.c2c_r3_to_r0)) return false;
+        if (gr == 0) {
+            for (int l = 0; l < 20; ++l) {
+                const uint8_t * src = sym_u8 + (size_t) l * kLayerStrideB;
+                rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, src,            full_swa, a_d2d);
+                rt_.memcpy_d2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  src + full_swa, full_sc,  a_d2d);
+            }
         }
+        if (cfg_.async_stream && !rt_.sync(0)) return false;
+        if (used_overlap_ag && !rt_.sync_comm(0)) return false;
+    } else {
+        if (use_c2c_kv && cfg_.async_stream && !rt_.sync(0)) return false;
+        if (used_overlap_ag) {
+            if (!rt_.sync_comm(0)) return false;
+            barrier();
+            if (sp4_is_last) {
+                if (!rt_.shmem_clear_all_signals()) return false;
+                barrier();
+            }
+        }
+        barrier();
+        constexpr bool async_end = false;
+        if (gr == last_gr) {
+            for (int l = 0; l < n_bcast_l; ++l) {
+                uint8_t * dst = shm_u8 + (size_t) l * per_l;
+                rt_.memcpy_d2h(0, dst,            static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, full_swa, async_end);
+                rt_.memcpy_d2h(0, dst + full_swa, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  full_sc,  async_end);
+            }
+            if (sp4_is_last) {
+                for (int fi = 0; fi < 3; ++fi) {
+                    const uint8_t * src = static_cast<const uint8_t *>(mb.verify_carry[(size_t) fi].ptr) + 255u * DSV41_CARRY_ROW_BYTES;
+                    rt_.memcpy_d2h(0, shm_u8 + carry_off + (size_t) fi * DSV41_CARRY_ROW_BYTES, src, DSV41_CARRY_ROW_BYTES, async_end);
+                }
+            }
+            if (async_end && !rt_.sync(0)) return false;
+        }
+        barrier();
+        if (sp4_is_last ? (gr != last_gr) : (gr == 0)) {
+            for (int l = 0; l < n_bcast_l; ++l) {
+                const uint8_t * src = shm_u8 + (size_t) l * per_l;
+                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, src,            full_swa, async_end);
+                rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  src + full_swa, full_sc,  async_end);
+            }
+        }
+        if (sp4_is_last && !slot_verify_carry_.empty()) {
+            for (int fi = 0; fi < 3; ++fi) {
+                rt_.memcpy_h2d(0, slot_verify_carry_[0][(size_t) sl][(size_t) fi].ptr,
+                               shm_u8 + carry_off + (size_t) fi * DSV41_CARRY_ROW_BYTES, DSV41_CARRY_ROW_BYTES, async_end);
+            }
+        }
+        if (async_end && !rt_.sync(0)) return false;
+        if (sp4_is_last) sync_swa_shadow(false);
+        barrier();
     }
-    barrier();
-    if (gr < 3) {
-        for (int l = 0; l < n_bcast_l; ++l) {
-            const uint8_t * src = shm_u8 + (size_t) l * per_l;
-            rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa.ptr)       + swa_slot_off * 512u, src,            full_swa, false);
-            rt_.memcpy_h2d(0, static_cast<uint8_t *>(ka_p.layers[l].swa_scale.ptr) + swa_slot_off * 16u,  src + full_swa, full_sc,  false);
-        }
-    }
-    if (!slot_verify_carry_.empty()) {
-        for (int fi = 0; fi < 3; ++fi) {
-            rt_.memcpy_h2d(0, slot_verify_carry_[0][(size_t) sl][(size_t) fi].ptr,
-                           shm_u8 + carry_off + (size_t) fi * DSV41_CARRY_ROW_BYTES, DSV41_CARRY_ROW_BYTES, false);
-        }
-    }
-    sync_swa_shadow(false);
-    barrier();
-    slot_carry_state_[(size_t) sl] = { start_pos + kMacro - 1, 1, -1, true };
+    slot_carry_state_[(size_t) sl] = { start_pos + n_valid - 1, 1, -1, true };
     return true;
 }
 

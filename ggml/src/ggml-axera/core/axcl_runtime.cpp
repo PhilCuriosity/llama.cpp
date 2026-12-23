@@ -343,7 +343,12 @@ struct mc_device_runtime::axcl_api {
     int32_t (*shmem_signal_alloc)(void **, uint32_t)                         = nullptr;
     int32_t (*shmem_signal_free)(void *)                                     = nullptr;
     int32_t (*shmem_signal_clear_local)(void *, uint32_t, uint32_t)          = nullptr;
+    int32_t (*shmem_signal_read_local)(void *, uint32_t, uint32_t, uint16_t *) = nullptr;
     int32_t (*shmem_signal_ptr)(void *, uint32_t, int32_t, void *)           = nullptr;
+    int32_t (*shmem_put_on_stream)(void *, const void *, size_t, int32_t, void *) = nullptr;
+    int32_t (*shmem_put_signal_on_stream)(void *, const void *, size_t, void *, uint32_t, uint16_t, int32_t, int32_t, void *) = nullptr;
+    int32_t (*shmem_signal_update_on_stream)(void *, uint32_t, uint16_t, int32_t, int32_t, void *) = nullptr;
+    int32_t (*shmem_signal_wait_on_stream)(void *, uint32_t, int32_t, uint16_t, void *) = nullptr;
 };
 
 mc_device_runtime::mc_device_runtime() = default;
@@ -468,7 +473,22 @@ bool mc_device_runtime::init(int world, bool prefer_axcl, const std::vector<int3
                     };
                     mk_ev(&ranks_[r]->dma_done_event);
                     mk_ev(&ranks_[r]->compute_done_event);
+                    mk_ev(&ranks_[r]->compute_done_event2);
                     mk_ev(&ranks_[r]->comm_done_event);
+                    ranks_[r]->overlap_ring_size = 0;
+                    for (int ei = 0; ei < kOverlapEventRing; ++ei) {
+                        mk_ev(&ranks_[r]->compute_done_ring[ei]);
+                        mk_ev(&ranks_[r]->compute_done_ring2[ei]);
+                        mk_ev(&ranks_[r]->comm_done_ring[ei]);
+                        if (ranks_[r]->compute_done_ring[ei] && ranks_[r]->compute_done_ring2[ei] && ranks_[r]->comm_done_ring[ei]) {
+                            ranks_[r]->overlap_ring_size = ei + 1;
+                        } else {
+                            for (void ** ev : { &ranks_[r]->comm_done_ring[ei], &ranks_[r]->compute_done_ring2[ei], &ranks_[r]->compute_done_ring[ei] }) {
+                                if (*ev && api_->destroy_event) { api_->destroy_event(*ev); *ev = nullptr; }
+                            }
+                            break;
+                        }
+                    }
                     mk_ev(&ranks_[r]->neulink_order_event);
                 }
             }
@@ -529,7 +549,15 @@ void mc_device_runtime::destroy_rank(rank_ctx & r, bool reset_dev) {
             if (api_->ccl_comm_destroy) api_->ccl_comm_destroy(r.ccl_comm);
             r.ccl_comm = nullptr;
         }
-        for (void ** ev : { &r.neulink_order_event, &r.comm_done_event, &r.compute_done_event, &r.dma_done_event }) {
+        for (int ei = 0; ei < kOverlapEventRing; ++ei) {
+            for (void ** ev : { &r.comm_done_ring[ei], &r.compute_done_ring2[ei], &r.compute_done_ring[ei] }) {
+                if (*ev && api_->destroy_event) {
+                    api_->destroy_event(*ev);
+                    *ev = nullptr;
+                }
+            }
+        }
+        for (void ** ev : { &r.neulink_order_event, &r.comm_done_event, &r.compute_done_event2, &r.compute_done_event, &r.dma_done_event }) {
             if (*ev && api_->destroy_event) {
                 api_->destroy_event(*ev);
                 *ev = nullptr;
@@ -762,6 +790,15 @@ bool mc_device_runtime::wait_compute_on_comm(int rank) {
     return wait_ev(rank, rk.comm_stream, rk.compute_done_event, rk.stream);
 }
 
+bool mc_device_runtime::record_compute_event2(int rank) {
+    return record_ev(rank, ranks_[rank]->compute_done_event2, ranks_[rank]->stream);
+}
+
+bool mc_device_runtime::wait_compute_on_comm2(int rank) {
+    auto & rk = *ranks_[rank];
+    return wait_ev(rank, rk.comm_stream, rk.compute_done_event2, rk.stream);
+}
+
 bool mc_device_runtime::record_comm_event(int rank) {
     return record_ev(rank, ranks_[rank]->comm_done_event, ranks_[rank]->comm_stream);
 }
@@ -769,6 +806,50 @@ bool mc_device_runtime::record_comm_event(int rank) {
 bool mc_device_runtime::wait_comm_on_compute(int rank) {
     auto & rk = *ranks_[rank];
     return wait_ev(rank, rk.stream, rk.comm_done_event, rk.comm_stream);
+}
+
+int mc_device_runtime::overlap_event_ring_size(int rank) const {
+    if (rank < 0 || rank >= (int) ranks_.size()) return 0;
+    return ranks_[rank]->overlap_ring_size;
+}
+
+bool mc_device_runtime::record_compute_event_slot(int rank, int slot) {
+    const int n = ranks_[rank]->overlap_ring_size;
+    if (n <= 0) return record_compute_event(rank);
+    return record_ev(rank, ranks_[rank]->compute_done_ring[slot % n], ranks_[rank]->stream);
+}
+
+bool mc_device_runtime::wait_compute_on_comm_slot(int rank, int slot) {
+    auto & rk = *ranks_[rank];
+    const int n = rk.overlap_ring_size;
+    if (n <= 0) return wait_compute_on_comm(rank);
+    return wait_ev(rank, rk.comm_stream, rk.compute_done_ring[slot % n], rk.stream);
+}
+
+bool mc_device_runtime::record_compute_event2_slot(int rank, int slot) {
+    const int n = ranks_[rank]->overlap_ring_size;
+    if (n <= 0) return record_compute_event2(rank);
+    return record_ev(rank, ranks_[rank]->compute_done_ring2[slot % n], ranks_[rank]->stream);
+}
+
+bool mc_device_runtime::wait_compute_on_comm2_slot(int rank, int slot) {
+    auto & rk = *ranks_[rank];
+    const int n = rk.overlap_ring_size;
+    if (n <= 0) return wait_compute_on_comm2(rank);
+    return wait_ev(rank, rk.comm_stream, rk.compute_done_ring2[slot % n], rk.stream);
+}
+
+bool mc_device_runtime::record_comm_event_slot(int rank, int slot) {
+    const int n = ranks_[rank]->overlap_ring_size;
+    if (n <= 0) return record_comm_event(rank);
+    return record_ev(rank, ranks_[rank]->comm_done_ring[slot % n], ranks_[rank]->comm_stream);
+}
+
+bool mc_device_runtime::wait_comm_on_compute_slot(int rank, int slot) {
+    auto & rk = *ranks_[rank];
+    const int n = rk.overlap_ring_size;
+    if (n <= 0) return wait_comm_on_compute(rank);
+    return wait_ev(rank, rk.stream, rk.comm_done_ring[slot % n], rk.comm_stream);
 }
 
 bool mc_device_runtime::sync_comm(int rank) {
@@ -1381,6 +1462,12 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
             sym(api_->shmem_signal_free,        "axShmemSignalFree") &&
             sym(api_->shmem_signal_clear_local, "axShmemSignalClearLocal") &&
             sym(api_->shmem_signal_ptr,         "axShmemSignalPtr");
+        // Optional stream-ordered RMA symbols (Wave-9 P13 dual-stream AG/Attn overlap)
+        (void) sym(api_->shmem_put_on_stream,           "axShmemPutOnStream");
+        (void) sym(api_->shmem_put_signal_on_stream,    "axShmemPutSignalOnStream");
+        (void) sym(api_->shmem_signal_update_on_stream, "axShmemSignalUpdateOnStream");
+        (void) sym(api_->shmem_signal_wait_on_stream,   "axShmemSignalWaitOnStream");
+        (void) sym(api_->shmem_signal_read_local,       "axShmemSignalReadLocal");
         if (!ok) {
             std::fprintf(stderr, "axera axcl: ERROR: failed to resolve libaxshmem.so symbols\n");
             dlclose(api_->shmem_so);
@@ -1425,15 +1512,15 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
 
     if (api_->shmem_malloc(&sym_attn_partial_, kShmemPartialBytes) != kAxclSucc || !sym_attn_partial_ ||
         api_->shmem_malloc(&sym_moe_partial_, kShmemPartialBytes) != kAxclSucc || !sym_moe_partial_ ||
-        api_->shmem_signal_alloc(&shmem_sig_, 8u) != kAxclSucc || !shmem_sig_) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(2x24MB)/axShmemSignalAlloc(8) failed rank=%d\n",
+        api_->shmem_signal_alloc(&shmem_sig_, 16u) != kAxclSucc || !shmem_sig_) {
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(2x24MB)/axShmemSignalAlloc(16) failed rank=%d\n",
                      global_rank);
         teardown_shmem();
         return false;
     }
     sym_partial_bytes_ = kShmemPartialBytes;
-    if (api_->shmem_signal_clear_local(shmem_sig_, 0u, 8u) != kAxclSucc) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemSignalClearLocal(0, 8) failed rank=%d\n", global_rank);
+    if (api_->shmem_signal_clear_local(shmem_sig_, 0u, 16u) != kAxclSucc) {
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemSignalClearLocal(0, 16) failed rank=%d\n", global_rank);
         teardown_shmem();
         return false;
     }
@@ -1512,6 +1599,107 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
     }
     return true;
 #endif
+}
+
+bool mc_device_runtime::shmem_comm_overlap_ready() const {
+    return kind_ == mc_backend_kind::AXCL && shmem_active_ && shmem_sig_ && sym_attn_partial_ &&
+           api_ && api_->shmem_put_on_stream && api_->shmem_put_signal_on_stream &&
+           api_->shmem_signal_update_on_stream && api_->shmem_signal_wait_on_stream;
+}
+
+bool mc_device_runtime::shmem_sp4_allgather_half_on_comm(
+        int rank, int global_rank, int layer_idx, int half_idx, bool reset_odd_npu_sigs) {
+    if (!shmem_comm_overlap_ready() || rank < 0 || rank >= (int) ranks_.size() ||
+        global_rank < 0 || global_rank >= 4 || (half_idx != 0 && half_idx != 1)) {
+        return false;
+    }
+    bind_thread(rank);
+    void * st = ranks_[rank]->comm_stream;
+    if (!st) return false;
+
+    // 4-rank 1-hop ring pairs: R1 = (0<->1, 2<->3), R2 = (0<->3, 1<->2).
+    static constexpr int kP01[4] = { 1, 0, 3, 2 };
+    static constexpr int kP03[4] = { 3, 2, 1, 0 };
+    static constexpr int32_t kSigSet = 0;  // AX_SHMEM_SIGNAL_SET
+    static constexpr int32_t kCmpGe  = 0;  // AX_SHMEM_CMP_GE
+    constexpr size_t kRowBytes   = 5120u * sizeof(uint16_t);
+    constexpr size_t kHalfBytes  = 256u * kRowBytes;  // 2,621,440 B (sub0 or sub1)
+    constexpr size_t kRankBytes  = 512u * kRowBytes;  // 5,242,880 B
+
+    const int      p01  = kP01[global_rank];
+    const int      p03  = kP03[global_rank];
+    const uint32_t par  = static_cast<uint32_t>(layer_idx & 1);
+    const uint32_t base = 8u + par * 4u;
+    const uint32_t opp  = 8u + (1u - par) * 4u;
+    const uint32_t s_r1 = base + (half_idx == 0 ? 0u : 2u);
+    const uint32_t s_r2 = base + (half_idx == 0 ? 1u : 3u);
+
+    uint8_t * sym = static_cast<uint8_t *>(sym_attn_partial_);
+    auto slice_ptr = [&](int r_idx) -> void * {
+        return sym + (size_t) r_idx * kRankBytes + (size_t) half_idx * kHalfBytes;
+    };
+
+    // Ready barrier with R1 peer before remote Put (guarantees peer finished prior layer/C2C KV).
+    if (api_->shmem_signal_update_on_stream(shmem_sig_, s_r1, 1u, kSigSet, p01, st) != kAxclSucc ||
+        api_->shmem_signal_wait_on_stream(shmem_sig_, s_r1, kCmpGe, 1u, st) != kAxclSucc) {
+        return false;
+    }
+    // On sub0 (hidden inside sub1 NPU Attn), asynchronously reset opposite parity comm slots (opp..opp+3)
+    // and NPU odd-parity slots (4..7) so subsequent moe_sp4 starts with clean zeroed odd signals.
+    if (half_idx == 0) {
+        for (uint32_t k = 0; k < 4u; ++k) {
+            if (api_->shmem_signal_update_on_stream(shmem_sig_, opp + k, 0u, kSigSet, global_rank, st) != kAxclSucc) {
+                return false;
+            }
+        }
+        if (reset_odd_npu_sigs) {
+            for (uint32_t k = 4u; k < 8u; ++k) {
+                if (api_->shmem_signal_update_on_stream(shmem_sig_, k, 0u, kSigSet, global_rank, st) != kAxclSucc) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Round 1 (2.5 MiB 1-hop exchange with p01)
+    void * my_slice = slice_ptr(global_rank);
+    if (api_->shmem_put_signal_on_stream(my_slice, my_slice, kHalfBytes, shmem_sig_, s_r1, 2u, kSigSet, p01, st) != kAxclSucc ||
+        api_->shmem_signal_wait_on_stream(shmem_sig_, s_r1, kCmpGe, 2u, st) != kAxclSucc) {
+        return false;
+    }
+
+    // Round 2 (2 x 2.5 MiB 1-hop exchange with p03)
+    const int qa = (global_rank < 2) ? 0 : 2;
+    const int qb = qa + 1;
+    if (api_->shmem_signal_update_on_stream(shmem_sig_, s_r2, 1u, kSigSet, p03, st) != kAxclSucc ||
+        api_->shmem_signal_wait_on_stream(shmem_sig_, s_r2, kCmpGe, 1u, st) != kAxclSucc ||
+        api_->shmem_put_on_stream(slice_ptr(qa), slice_ptr(qa), kHalfBytes, p03, st) != kAxclSucc ||
+        api_->shmem_put_signal_on_stream(slice_ptr(qb), slice_ptr(qb), kHalfBytes, shmem_sig_, s_r2, 2u, kSigSet, p03, st) != kAxclSucc ||
+        api_->shmem_signal_wait_on_stream(shmem_sig_, s_r2, kCmpGe, 2u, st) != kAxclSucc) {
+        return false;
+    }
+    return true;
+}
+
+bool mc_device_runtime::shmem_clear_all_signals() {
+    if (kind_ != mc_backend_kind::AXCL || !shmem_active_ || !shmem_sig_ || !api_ || !api_->shmem_signal_clear_local) {
+        return true;
+    }
+    return api_->shmem_signal_clear_local(shmem_sig_, 0u, 16u) == kAxclSucc;
+}
+
+void mc_device_runtime::shmem_dump_signals(int global_rank, const char * tag) const {
+    if (kind_ != mc_backend_kind::AXCL || !shmem_active_ || !shmem_sig_ || !api_ || !api_->shmem_signal_read_local) {
+        return;
+    }
+    uint16_t vals[16] = {};
+    if (api_->shmem_signal_read_local(shmem_sig_, 0u, 16u, vals) == kAxclSucc) {
+        std::fprintf(stderr, "[dsv41-sig] r%d %s: [%u,%u,%u,%u | %u,%u,%u,%u | %u,%u,%u,%u | %u,%u,%u,%u]\n",
+                     global_rank, tag ? tag : "",
+                     vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7],
+                     vals[8], vals[9], vals[10], vals[11], vals[12], vals[13], vals[14], vals[15]);
+        std::fflush(stderr);
+    }
 }
 
 bool mc_device_runtime::run_shm_allreduce_bf16(int rank, const void * send_ptr, void * recv_ptr, size_t count, bool on_comm_stream) {

@@ -298,6 +298,30 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     };
     constexpr int64_t kScaleGrp = 16;  // Official ModelOpt NVFP4 group size
+    bool backbone_nvfp4 = (cfg_.precision == dsv41_weight_precision::NVFP4);
+    if (!resolved_.empty()) {
+        const auto & rk0 = resolved_[0];
+        const mc_kernel_handle * k_probe = rk0.sp4_attn_rep[0];
+        for (int b = 0; !k_probe && b < DSV41_NUM_BUCKETS; ++b) {
+            if (rk0.attn_bucket[(size_t) b][0]) k_probe = rk0.attn_bucket[(size_t) b][0];
+            else if (rk0.attn_batched_bucket[(size_t) b][0]) k_probe = rk0.attn_batched_bucket[(size_t) b][0];
+            else if (rk0.sb_bucket[(size_t) b][0]) k_probe = rk0.sb_bucket[(size_t) b][0];
+        }
+        if (k_probe) {
+            for (size_t i = 0; i < k_probe->input_names.size() && i < k_probe->input_bytes.size(); ++i) {
+                if (k_probe->input_names[i] == "wqa") {
+                    backbone_nvfp4 = (k_probe->input_bytes[i] == 1280u * 2560u);
+                    break;
+                }
+                if (k_probe->input_names[i] == "wqa_b") {
+                    backbone_nvfp4 = (k_probe->input_bytes[i] == 3u * 1280u * 2560u);
+                    break;
+                }
+            }
+        }
+    }
+    const int64_t dense_grp   = backbone_nvfp4 ? kScaleGrp : 32;
+    const int64_t exp_grp     = backbone_nvfp4 ? kScaleGrp : 32;
     const bool use_mxfp8_head = using_mxfp8_lm_head(0);
     const int  world          = cfg_.world;
     const int  sh_w           = shard_world();
@@ -307,8 +331,8 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
     const bool verbose        = (rt_.kind() == mc_backend_kind::AXCL);
 
     if (verbose) {
-        std::fprintf(stderr, "[dsv41] loading weights (world=%d, precision=nvfp4, lm_head=%s, threads=%d)...\n",
-                     world, use_mxfp8_head ? "mxfp8" : "bf16", n_threads);
+        std::fprintf(stderr, "[dsv41] loading weights (world=%d, precision=%s, lm_head=%s, threads=%d)...\n",
+                     world, backbone_nvfp4 ? "nvfp4" : "native", use_mxfp8_head ? "mxfp8" : "bf16", n_threads);
         std::fflush(stderr);
     }
     for (int r = 0; r < world; ++r) weights_[(size_t) r].free_all(rt_);
@@ -511,15 +535,21 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         if ((v == 1 || v == 2 || v == 4) && v <= sh_w) moe_tp = v;
     }
     if (moe_tp > sh_w) moe_tp = std::max(1, sh_w);
+    int hybrid_ep4_layers = 0;  // Single-node Hybrid-CED: L0..L(N-1) EP4 shadow experts alongside 40L TP4
+    if (const char * he = std::getenv("GGML_AXERA_DSV41_HYBRID_EP4_LAYERS")) {
+        hybrid_ep4_layers = std::clamp(std::atoi(he), 0, DSV41_LAYERS);
+    }
+    if (moe_tp != 4 || sh_w != 4) hybrid_ep4_layers = 0;
+    moe_tp4_primary_ = (moe_tp == 4);
 
     for (int l = 0; l < DSV41_LAYERS; ++l) {
         const std::string p    = "layers." + std::to_string(l) + ".";
         const auto        spec = dsv41_describe_layer(l);
         const bool        need_tp4 = (attn_need_tp4_ && sh_w > 1);
         const bool        need_rep = (attn_need_rep_ || !need_tp4);
-        const int64_t     non_swa_tile = (spec.mode != dsv41_layer_mode::SWA) ? 1024 : 0;
+        const int64_t     non_swa_tile = (spec.mode != dsv41_layer_mode::SWA) ? (backbone_nvfp4 ? 1024 : 512) : 0;
 
-        // 1a. Attention weights
+        // 1a. Attention weights (NVFP4-G16 or Native MXFP8-G32)
         std::vector<host_blob> attn_blobs;
         attn_blobs.reserve(24);
         stage_direct(attn_blobs, "norm", p + "attn_norm.weight");
@@ -529,19 +559,19 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         stage_direct(attn_blobs, "base", p + "hc_attn_base");
         stage_direct(attn_blobs, "gain", p + "hc_attn_scale");
         stage_bf16_cast(attn_blobs, "hc", p + "hc_attn_fn");
-        stage_quant_pair(attn_blobs, "wqa", "sqa", p + "attn.wq_a.weight", p + "attn.wq_a.scale", true);
-        stage_quant_pair(attn_blobs, "wkv", "skv", p + "attn.wkv.weight",  p + "attn.wkv.scale",  true);
+        stage_quant_pair(attn_blobs, "wqa", "sqa", p + "attn.wq_a.weight", p + "attn.wq_a.scale", backbone_nvfp4);
+        stage_quant_pair(attn_blobs, "wkv", "skv", p + "attn.wkv.weight",  p + "attn.wkv.scale",  backbone_nvfp4);
         if (need_rep) {
-            stage_quant_pair(attn_blobs, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", true, non_swa_tile);
-            stage_quant_pair(attn_blobs, "woa", "soa", p + "attn.wo_a.weight", p + "attn.wo_a.scale", true);
-            stage_quant_pair(attn_blobs, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", true, non_swa_tile);
+            stage_quant_pair(attn_blobs, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", backbone_nvfp4, non_swa_tile);
+            stage_quant_pair(attn_blobs, "woa", "soa", p + "attn.wo_a.weight", p + "attn.wo_a.scale", backbone_nvfp4);
+            stage_quant_pair(attn_blobs, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", backbone_nvfp4, non_swa_tile);
         }
         if (need_tp4) {
             std::vector<host_blob> full_sink, full_wqb, full_woa, full_wob;
             stage_direct(full_sink, "sink", p + "attn.attn_sink");
-            stage_quant_pair(full_wqb, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", true, 0);
-            stage_quant_pair(full_woa, "woa", "soa", p + "attn.wo_a.weight", p + "attn.wo_a.scale", true, 0);
-            stage_quant_pair(full_wob, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", true, 0);
+            stage_quant_pair(full_wqb, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", backbone_nvfp4, 0);
+            stage_quant_pair(full_woa, "woa", "soa", p + "attn.wo_a.weight", p + "attn.wo_a.scale", backbone_nvfp4, 0);
+            stage_quant_pair(full_wob, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", backbone_nvfp4, 0);
             const auto * l_wqb = idx.find(p + "attn.wq_b.weight");
             const auto * l_wob = idx.find(p + "attn.wo_b.weight");
             std::vector<std::thread> ths;
@@ -556,16 +586,16 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                         upload_raw(r, dm, "sink", full_sink[0].data.data() + (size_t) gr * sb, sb);
                     }
                     if (full_wqb.size() == 2 && l_wqb && l_wqb->shape.size() >= 2) {
-                        const int64_t r_sh  = l_wqb->shape[0] / sh_w;
+                        const int64_t r_sh   = l_wqb->shape[0] / sh_w;
                         const int64_t c_full = (l_wqb->dtype == "U8") ? (l_wqb->shape[1] * 2) : l_wqb->shape[1];
-                        const size_t  wb_sh = full_wqb[0].data.size() / (size_t) sh_w;
-                        const size_t  sb_sh = full_wqb[1].data.size() / (size_t) sh_w;
+                        const size_t  wb_sh  = full_wqb[0].data.size() / (size_t) sh_w;
+                        const size_t  sb_sh  = full_wqb[1].data.size() / (size_t) sh_w;
                         std::vector<host_blob> sh(2);
                         sh[0] = { "wqb", { full_wqb[0].data.begin() + (ptrdiff_t) ((size_t) gr * wb_sh),
                                            full_wqb[0].data.begin() + (ptrdiff_t) ((size_t) (gr + 1) * wb_sh) } };
                         sh[1] = { "sqb", { full_wqb[1].data.begin() + (ptrdiff_t) ((size_t) gr * sb_sh),
                                            full_wqb[1].data.begin() + (ptrdiff_t) ((size_t) (gr + 1) * sb_sh) } };
-                        if (non_swa_tile > 0) tile_decode_pair(sh, "wqb", "sqb", r_sh, c_full, non_swa_tile, true, kScaleGrp);
+                        if (non_swa_tile > 0) tile_decode_pair(sh, "wqb", "sqb", r_sh, c_full, non_swa_tile, backbone_nvfp4, dense_grp);
                         upload_raw(r, dm, "wqb", sh[0].data.data(), sh[0].data.size());
                         upload_raw(r, dm, "sqb", sh[1].data.data(), sh[1].data.size());
                     }
@@ -579,8 +609,10 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                         const int64_t r_full = l_wob->shape[0];
                         const int64_t c_full = (l_wob->dtype == "U8") ? (l_wob->shape[1] * 2) : l_wob->shape[1];
                         const int64_t c_sh   = c_full / sh_w;
-                        const size_t  w_row  = (size_t) (c_full / 2), w_sh = (size_t) (c_sh / 2);
-                        const size_t  s_row  = (size_t) (c_full / kScaleGrp), s_sh = (size_t) (c_sh / kScaleGrp);
+                        const size_t  w_row  = backbone_nvfp4 ? (size_t) (c_full / 2) : (size_t) c_full;
+                        const size_t  w_sh   = backbone_nvfp4 ? (size_t) (c_sh / 2)   : (size_t) c_sh;
+                        const size_t  s_row  = (size_t) (c_full / dense_grp);
+                        const size_t  s_sh   = (size_t) (c_sh / dense_grp);
                         std::vector<host_blob> sh(2);
                         sh[0] = { "wob", std::vector<uint8_t>((size_t) r_full * w_sh) };
                         sh[1] = { "sob", std::vector<uint8_t>((size_t) r_full * s_sh) };
@@ -588,7 +620,7 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                             std::memcpy(sh[0].data.data() + (size_t) row * w_sh, full_wob[0].data.data() + (size_t) row * w_row + (size_t) gr * w_sh, w_sh);
                             std::memcpy(sh[1].data.data() + (size_t) row * s_sh, full_wob[1].data.data() + (size_t) row * s_row + (size_t) gr * s_sh, s_sh);
                         }
-                        if (non_swa_tile > 0) tile_decode_pair(sh, "wob", "sob", r_full, c_sh, non_swa_tile, true, kScaleGrp);
+                        if (non_swa_tile > 0) tile_decode_pair(sh, "wob", "sob", r_full, c_sh, non_swa_tile, backbone_nvfp4, dense_grp);
                         upload_raw(r, dm, "wob", sh[0].data.data(), sh[0].data.size());
                         upload_raw(r, dm, "sob", sh[1].data.data(), sh[1].data.size());
                     }
@@ -597,17 +629,17 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
             for (auto & th : ths) th.join();
         }
         if (spec.mode == dsv41_layer_mode::FULL || spec.mode == dsv41_layer_mode::PUBLISH) {
-            stage_quant_pair(attn_blobs, "wc", "sc", p + "attn.compressor.wkv.weight", "", true);
+            stage_quant_pair(attn_blobs, "wc", "sc", p + "attn.compressor.wkv.weight", "", backbone_nvfp4);
             stage_direct(attn_blobs, "nc", p + "attn.compressor.norm.weight");
-            if (spec.mode == dsv41_layer_mode::FULL) stage_quant_pair(attn_blobs, "wg", "sg", p + "attn.compressor.wgate.weight", "", true);
-            stage_quant_pair(attn_blobs, "wk", "sk", p + "attn.indexer.wk.weight", "", true);
+            if (spec.mode == dsv41_layer_mode::FULL) stage_quant_pair(attn_blobs, "wg", "sg", p + "attn.compressor.wgate.weight", "", backbone_nvfp4);
+            stage_quant_pair(attn_blobs, "wk", "sk", p + "attn.indexer.wk.weight", "", backbone_nvfp4);
             stage_direct(attn_blobs, "nk", p + "attn.indexer.k_norm.weight");
-            stage_quant_pair(attn_blobs, "wi", "si", p + "attn.indexer.wq_b.weight", p + "attn.indexer.wq_b.scale",
-                             true, (spec.mode == dsv41_layer_mode::FULL) ? non_swa_tile : 0);
-            stage_quant_pair(attn_blobs, "wh", "sh", p + "attn.indexer.weights_proj.weight", "", true);
+            const int64_t wi_tile = (!backbone_nvfp4 || spec.mode == dsv41_layer_mode::FULL) ? non_swa_tile : 0;
+            stage_quant_pair(attn_blobs, "wi", "si", p + "attn.indexer.wq_b.weight", p + "attn.indexer.wq_b.scale", backbone_nvfp4, wi_tile);
+            stage_quant_pair(attn_blobs, "wh", "sh", p + "attn.indexer.weights_proj.weight", "", backbone_nvfp4);
         } else if (spec.mode == dsv41_layer_mode::REINDEX) {
-            stage_quant_pair(attn_blobs, "wi", "si", p + "attn.indexer.wq_b.weight", p + "attn.indexer.wq_b.scale", true, non_swa_tile);
-            stage_quant_pair(attn_blobs, "wh", "sh", p + "attn.indexer.weights_proj.weight", "", true);
+            stage_quant_pair(attn_blobs, "wi", "si", p + "attn.indexer.wq_b.weight", p + "attn.indexer.wq_b.scale", backbone_nvfp4, non_swa_tile);
+            stage_quant_pair(attn_blobs, "wh", "sh", p + "attn.indexer.weights_proj.weight", "", backbone_nvfp4);
         }
 
         // 1b. MoE common + TP4 shared experts (MXFP8 -> NVFP4-G16)
@@ -639,11 +671,16 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                         std::memcpy(w2_sh.data() + (size_t) row * (size_t) sc2, w2_all.data() + (size_t) row * (size_t) c2 + (size_t) gr * (size_t) sc2, (size_t) sc2);
                         std::memcpy(s2_sh.data() + (size_t) row * (size_t) sg2, s2_all.data() + (size_t) row * (size_t) g2 + (size_t) gr * (size_t) sg2, (size_t) sg2);
                     }
-                    std::vector<uint8_t> w2_q4((size_t) r2 * (size_t) (sc2 / 2)), s2_q4((size_t) r2 * (size_t) (sc2 / kScaleGrp));
-                    dsv41_mxfp8_g32_to_nvfp4_g16(w2_sh.data(), s2_sh.data(), w2_q4.data(), s2_q4.data(), r2, sc2);
                     rt_.bind_thread(r);
-                    upload_raw(r, weights_[(size_t) r].moe[l], "shared_down",       w2_q4.data(), w2_q4.size());
-                    upload_raw(r, weights_[(size_t) r].moe[l], "shared_down_scale", s2_q4.data(), s2_q4.size());
+                    if (backbone_nvfp4) {
+                        std::vector<uint8_t> w2_q4((size_t) r2 * (size_t) (sc2 / 2)), s2_q4((size_t) r2 * (size_t) (sc2 / kScaleGrp));
+                        dsv41_mxfp8_g32_to_nvfp4_g16(w2_sh.data(), s2_sh.data(), w2_q4.data(), s2_q4.data(), r2, sc2);
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down",       w2_q4.data(), w2_q4.size());
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down_scale", s2_q4.data(), s2_q4.size());
+                    } else {
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down",       w2_sh.data(), w2_sh.size());
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down_scale", s2_sh.data(), s2_sh.size());
+                    }
                 }
             }
         }
@@ -654,7 +691,6 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
             if (sw3 && ss1 && ss3 && sw1->shape.size() >= 2 && sw1->dtype == "F8_E4M3") {
                 const int64_t r1 = sw1->shape[0], c = sw1->shape[1], g32 = c / 32, r_sh = r1 / std::max(1, sh_w);
                 const int64_t tile = k_tile_size(c, 1024), blocks = c / tile, c_rows = r_sh / 4;
-                const int64_t c_half = c / 2, q_tile = tile / 2, g_sc = c / kScaleGrp, s_tile_q = tile / kScaleGrp;
                 std::vector<uint8_t> w1_all((size_t) r1 * (size_t) c), w3_all((size_t) r1 * (size_t) c);
                 std::vector<uint8_t> s1_raw(ss1->nbytes), s3_raw(ss3->nbytes);
                 idx.pread_tensor(p + "ffn.shared_experts.w1.weight", w1_all.data(), w1_all.size());
@@ -665,24 +701,35 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                 const int64_t sr3 = (ss3->shape.size() >= 2) ? ss3->shape[0] : std::max<int64_t>(1, r1 / 32);
                 auto s1_all = expand_e8m0_block32(s1_raw.data(), r1, g32, sr1);
                 auto s3_all = expand_e8m0_block32(s3_raw.data(), r1, g32, sr3);
-                std::vector<uint8_t> w1_q4((size_t) r1 * (size_t) c_half), s1_q4((size_t) r1 * (size_t) g_sc);
-                std::vector<uint8_t> w3_q4((size_t) r1 * (size_t) c_half), s3_q4((size_t) r1 * (size_t) g_sc);
-                dsv41_mxfp8_g32_to_nvfp4_g16(w1_all.data(), s1_all.data(), w1_q4.data(), s1_q4.data(), r1, c);
-                dsv41_mxfp8_g32_to_nvfp4_g16(w3_all.data(), s3_all.data(), w3_q4.data(), s3_q4.data(), r1, c);
+                std::vector<uint8_t> w1_q4, s1_q4, w3_q4, s3_q4;
+                if (backbone_nvfp4) {
+                    w1_q4.resize((size_t) r1 * (size_t) (c / 2)); s1_q4.resize((size_t) r1 * (size_t) (c / kScaleGrp));
+                    w3_q4.resize((size_t) r1 * (size_t) (c / 2)); s3_q4.resize((size_t) r1 * (size_t) (c / kScaleGrp));
+                    dsv41_mxfp8_g32_to_nvfp4_g16(w1_all.data(), s1_all.data(), w1_q4.data(), s1_q4.data(), r1, c);
+                    dsv41_mxfp8_g32_to_nvfp4_g16(w3_all.data(), s3_all.data(), w3_q4.data(), s3_q4.data(), r1, c);
+                }
+                const uint8_t * w1_src = backbone_nvfp4 ? w1_q4.data() : w1_all.data();
+                const uint8_t * w3_src = backbone_nvfp4 ? w3_q4.data() : w3_all.data();
+                const uint8_t * s1_src = backbone_nvfp4 ? s1_q4.data() : s1_all.data();
+                const uint8_t * s3_src = backbone_nvfp4 ? s3_q4.data() : s3_all.data();
+                const int64_t   w_str  = backbone_nvfp4 ? (c / 2) : c;
+                const int64_t   s_str  = backbone_nvfp4 ? (c / kScaleGrp) : g32;
+                const int64_t   w_tile = backbone_nvfp4 ? (tile / 2) : tile;
+                const int64_t   s_tile = backbone_nvfp4 ? (tile / kScaleGrp) : (tile / 32);
                 for (int r = 0; r < world; ++r) {
                     const int64_t r0 = (int64_t) shard_rank(r) * r_sh;
-                    std::vector<uint8_t> pq((size_t) 4 * (size_t) blocks * 2u * (size_t) c_rows * (size_t) q_tile);
-                    std::vector<uint8_t> ps((size_t) 4 * (size_t) blocks * 2u * (size_t) c_rows * (size_t) s_tile_q);
+                    std::vector<uint8_t> pq((size_t) 4 * (size_t) blocks * 2u * (size_t) c_rows * (size_t) w_tile);
+                    std::vector<uint8_t> ps((size_t) 4 * (size_t) blocks * 2u * (size_t) c_rows * (size_t) s_tile);
                     for (int64_t core = 0; core < 4; ++core) {
                         for (int64_t b = 0; b < blocks; ++b) {
                             for (int64_t ch = 0; ch < c_rows; ++ch) {
                                 const int64_t sr    = r0 + core * c_rows + ch;
                                 const size_t  dst_g = (((size_t) core * (size_t) blocks + (size_t) b) * 2u + 0u) * (size_t) c_rows + (size_t) ch;
                                 const size_t  dst_u = (((size_t) core * (size_t) blocks + (size_t) b) * 2u + 1u) * (size_t) c_rows + (size_t) ch;
-                                std::memcpy(pq.data() + dst_g * (size_t) q_tile,   w1_q4.data() + (size_t) sr * (size_t) c_half + (size_t) b * (size_t) q_tile,   (size_t) q_tile);
-                                std::memcpy(pq.data() + dst_u * (size_t) q_tile,   w3_q4.data() + (size_t) sr * (size_t) c_half + (size_t) b * (size_t) q_tile,   (size_t) q_tile);
-                                std::memcpy(ps.data() + dst_g * (size_t) s_tile_q, s1_q4.data() + (size_t) sr * (size_t) g_sc   + (size_t) b * (size_t) s_tile_q, (size_t) s_tile_q);
-                                std::memcpy(ps.data() + dst_u * (size_t) s_tile_q, s3_q4.data() + (size_t) sr * (size_t) g_sc   + (size_t) b * (size_t) s_tile_q, (size_t) s_tile_q);
+                                std::memcpy(pq.data() + dst_g * (size_t) w_tile, w1_src + (size_t) sr * (size_t) w_str + (size_t) b * (size_t) w_tile, (size_t) w_tile);
+                                std::memcpy(pq.data() + dst_u * (size_t) w_tile, w3_src + (size_t) sr * (size_t) w_str + (size_t) b * (size_t) w_tile, (size_t) w_tile);
+                                std::memcpy(ps.data() + dst_g * (size_t) s_tile, s1_src + (size_t) sr * (size_t) s_str + (size_t) b * (size_t) s_tile, (size_t) s_tile);
+                                std::memcpy(ps.data() + dst_u * (size_t) s_tile, s3_src + (size_t) sr * (size_t) s_str + (size_t) b * (size_t) s_tile, (size_t) s_tile);
                             }
                         }
                     }
@@ -693,27 +740,28 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
             }
         }
 
-        // 1c. TP4/EP4-sharded NVFP4 routed experts (overlapped CPU pack + H2D)
+        // 1c. TP4/EP4-sharded NVFP4-G16 or Native MXFP4-G32 routed experts (overlapped CPU pack + H2D)
         const auto * probe1 = idx.find(p + "ffn.experts.0.w1.weight");
         const auto * probe2 = idx.find(p + "ffn.experts.0.w2.weight");
         if (probe1 && probe2 && probe1->shape.size() >= 2 && probe2->shape.size() >= 2) {
-            const int64_t e1_rows = probe1->shape[0], e1_half = probe1->shape[1], e1_g16 = (e1_half * 2) / kScaleGrp;
-            const int64_t e2_rows = probe2->shape[0], e2_half = probe2->shape[1], e2_g16 = (e2_half * 2) / kScaleGrp;
-            const int     ep_groups   = std::max(1, sh_w / moe_tp);
+            const int64_t e1_rows = probe1->shape[0], e1_half = probe1->shape[1], e1_g16 = (e1_half * 2) / exp_grp;
+            const int64_t e2_rows = probe2->shape[0], e2_half = probe2->shape[1], e2_g16 = (e2_half * 2) / exp_grp;
+            auto load_routed_experts = [&](int cur_moe_tp, bool to_ep4_shadow) {
+            const int     ep_groups   = std::max(1, sh_w / cur_moe_tp);
             const int     n_exp_shard = n_experts_tot / ep_groups;
-            const int64_t e1_rows_loc = e1_rows / moe_tp, e2_half_loc = e2_half / moe_tp, e2_g16_loc = e2_g16 / moe_tp;
-            if (verbose && l == 0 && shard_rank(0) == 0 && moe_tp > 1) {
-                std::fprintf(stderr, "[dsv41] MoE TP=%d x EP=%d ACTIVE (n_exp=%d, inter_loc=%lld)\n",
-                             moe_tp, ep_groups, n_exp_shard, (long long) e1_rows_loc);
+            const int64_t e1_rows_loc = e1_rows / cur_moe_tp, e2_half_loc = e2_half / cur_moe_tp, e2_g16_loc = e2_g16 / cur_moe_tp;
+            if (verbose && l == 0 && shard_rank(0) == 0 && !to_ep4_shadow && cur_moe_tp > 1) {
+                std::fprintf(stderr, "[dsv41] MoE TP=%d x EP=%d ACTIVE (n_exp=%d, inter_loc=%lld, hybrid_ep4_layers=%d)\n",
+                             cur_moe_tp, ep_groups, n_exp_shard, (long long) e1_rows_loc, hybrid_ep4_layers);
             }
             const int64_t gu_tile = k_tile_size(e1_half * 2, 1024), gu_blocks = (e1_half * 2) / gu_tile;
-            const int64_t gu_w_q = gu_tile / 2, gu_w_s = gu_tile / kScaleGrp, gu_crows = e1_rows_loc / 4;
+            const int64_t gu_w_q = gu_tile / 2, gu_w_s = gu_tile / exp_grp, gu_crows = e1_rows_loc / 4;
             const int64_t dn_tile = k_tile_size(e2_half * 2, 576), dn_blocks = (e2_half_loc * 2) / dn_tile;
-            const int64_t dn_w_q = dn_tile / 2, dn_w_s = dn_tile / kScaleGrp, dn_crows = e2_rows / 4;
+            const int64_t dn_w_q = dn_tile / 2, dn_w_s = dn_tile / exp_grp, dn_crows = e2_rows / 4;
 
             std::thread h2d_thread;
             for (int r = 0; r < world; ++r) {
-                const int     ep_rank = shard_rank(r) / moe_tp, tp_rank = shard_rank(r) % moe_tp;
+                const int     ep_rank = shard_rank(r) / cur_moe_tp, tp_rank = shard_rank(r) % cur_moe_tp;
                 const int     e_base  = ep_rank * n_exp_shard;
                 const int64_t gu_roff = (int64_t) tp_rank * e1_rows_loc, dn_boff = (int64_t) tp_rank * dn_blocks;
                 auto &        eb      = exp_bufs[r & 1];
@@ -725,11 +773,11 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
 
                 std::atomic<int> next_e{ 0 };
                 auto pack_worker = [&]() {
-                    std::vector<uint8_t> sfp8, tmp_q, tmp_s;
+                    std::vector<uint8_t> sfp8, pin, tmp_q, tmp_s;
                     auto convert_and_store = [&](const std::string & ep, const char * proj, int64_t erows, int64_t ehalf,
                                                  int64_t row_off, int64_t block_off, int64_t blocks, int64_t parts, int64_t part_idx,
                                                  int64_t crows, int64_t w_q, int64_t w_s, uint8_t * bank_q, uint8_t * bank_s) {
-                        const int64_t eg16 = (ehalf * 2) / kScaleGrp;
+                        const int64_t eg16 = (ehalf * 2) / exp_grp;
                         const std::string wn = ep + proj + ".weight", sn = ep + proj + ".weight_scale",
                                           sn_mx = ep + proj + ".scale", s2 = ep + proj + ".weight_scale_2";
                         const auto * wl = idx.find(wn), * sl = idx.find(sn), * sl_mx = idx.find(sn_mx);
@@ -737,7 +785,24 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                         const int64_t r_cnt = sliced_rows ? (crows * 4) : erows, r_off = sliced_rows ? row_off : 0;
                         tmp_q.resize((size_t) r_cnt * (size_t) ehalf);
                         tmp_s.resize((size_t) r_cnt * (size_t) eg16);
-                        if (wl && sl && wl->nbytes == (size_t) erows * (size_t) ehalf && sl->nbytes == (size_t) erows * (size_t) eg16) {
+                        if (!backbone_nvfp4) {
+                            if (wl && sl_mx && wl->nbytes == (size_t) erows * (size_t) ehalf && sl_mx->nbytes == (size_t) erows * (size_t) eg16) {
+                                idx.pread_tensor(wn,    tmp_q.data(), tmp_q.size(), (uint64_t) r_off * (uint64_t) ehalf);
+                                idx.pread_tensor(sn_mx, tmp_s.data(), tmp_s.size(), (uint64_t) r_off * (uint64_t) eg16);
+                            } else if (wl && sl && wl->nbytes == (size_t) erows * (size_t) ehalf) {
+                                float scale2 = 1.0f;
+                                if (idx.find(s2)) idx.pread_tensor(s2, &scale2, sizeof(scale2));
+                                const int64_t nv_scols = (ehalf * 2) / 16;
+                                pin.resize((size_t) r_cnt * (size_t) ehalf);
+                                sfp8.resize((size_t) r_cnt * (size_t) nv_scols);
+                                idx.pread_tensor(wn, pin.data(),  pin.size(),  (uint64_t) r_off * (uint64_t) ehalf);
+                                idx.pread_tensor(sn, sfp8.data(), sfp8.size(), (uint64_t) r_off * (uint64_t) nv_scols);
+                                dsv41_nvfp4_g16_to_mxfp4_g32(pin.data(), sfp8.data(), scale2, tmp_q.data(), tmp_s.data(), r_cnt, ehalf, nv_scols);
+                            } else {
+                                std::memset(tmp_q.data(), 0, tmp_q.size());
+                                std::memset(tmp_s.data(), 0, tmp_s.size());
+                            }
+                        } else if (wl && sl && wl->nbytes == (size_t) erows * (size_t) ehalf && sl->nbytes == (size_t) erows * (size_t) eg16) {
                             float scale2 = 1.0f;
                             if (idx.find(s2)) idx.pread_tensor(s2, &scale2, sizeof(scale2));
                             idx.pread_tensor(wn, tmp_q.data(), tmp_q.size(), (uint64_t) r_off * (uint64_t) ehalf);
@@ -787,9 +852,9 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                 for (auto & w : workers) w.join();
                 if (h2d_thread.joinable()) h2d_thread.join();
                 const int slot_idx = r & 1;
-                h2d_thread = std::thread([&, r, l, slot_idx]() {
+                h2d_thread = std::thread([&, r, l, slot_idx, to_ep4_shadow]() {
                     rt_.bind_thread(r);
-                    auto &       mm = weights_[(size_t) r].moe[l];
+                    auto &       mm = to_ep4_shadow ? weights_[(size_t) r].moe_ep4_shadow[l] : weights_[(size_t) r].moe[l];
                     const auto & b  = exp_bufs[slot_idx];
                     upload_raw(r, mm, "expert_gate_up",       b.gu_q.data(), b.gu_q.size());
                     upload_raw(r, mm, "expert_gate_up_scale", b.gu_s.data(), b.gu_s.size());
@@ -798,6 +863,11 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                 });
             }
             if (h2d_thread.joinable()) h2d_thread.join();
+            };
+            load_routed_experts(moe_tp, false);
+            if (hybrid_ep4_layers > 0 && l < hybrid_ep4_layers) {
+                load_routed_experts(1, true);
+            }
         }
         if (verbose && (l == 0 || ((l + 1) % 5) == 0 || l == DSV41_LAYERS - 1)) {
             const double el = elapsed_sec();

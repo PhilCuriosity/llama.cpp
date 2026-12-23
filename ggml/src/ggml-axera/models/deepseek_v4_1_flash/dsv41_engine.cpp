@@ -138,11 +138,13 @@ bool dsv41_rank_engine::load_all_kernels() {
                 }
                 std::ostringstream toss;
                 toss << tf.rdbuf();
+                const int exp_sites = (role.rfind("sp4_c2c_", 0) == 0) ? 0 : 36;
+                const int exp_both  = (role == "moe_sp4_t2048") ? 0 : 56;
                 const bool patch_ok = is_both_slot
                     ? patch_neulink_axmodel_blob(blob, toss.str(), shard_rank(r),
-                                                 rt_.shmem_patch_addrs(false), 56, &rt_.shmem_patch_addrs(true))
+                                                 rt_.shmem_patch_addrs(false), exp_both, &rt_.shmem_patch_addrs(true))
                     : patch_neulink_axmodel_blob(blob, toss.str(), shard_rank(r),
-                                                 rt_.shmem_patch_addrs(is_moe_slot), 36);
+                                                 rt_.shmem_patch_addrs(is_moe_slot), exp_sites);
                 if (!patch_ok) {
                     std::fprintf(stderr, "[dsv41] ERROR: SET_IMM patch failed rank=%d role='%s' table='%s'\n",
                                  shard_rank(r), role.c_str(), table_path.c_str());
@@ -273,6 +275,8 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
         }
         t.moe_macro_2048          = find_kernel(r, "moe_t2048");
         t.moe_macro_2048_sp4      = find_kernel(r, "moe_sp4_t2048");
+        t.moe_macro_2048_sp4_tp4  = find_kernel(r, "moe_sp4_tp4_t2048");
+        t.neulink_ag_hi_even_2048 = find_kernel(r, "neulink_ag_hi_even_t2048");
         t.sp4_mhc_ffn_prep_512    = find_kernel(r, "sp4_mhc_ffn_prep_t512");
         t.sp4_kv_append_swa       = find_kernel(r, "sp4_kv_append_swa_t256");
         t.sp4_kv_append_full      = find_kernel(r, "sp4_kv_append_full_t256");
@@ -289,6 +293,9 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
         }
         t.neulink_add_even_2048   = find_kernel(r, "neulink_add_even_t2048");
         t.neulink_add_odd_2048    = find_kernel(r, "neulink_add_odd_t2048");
+        t.sp4_c2c_shift           = find_kernel(r, "sp4_c2c_shift_t56");
+        t.sp4_c2c_ag_320k         = find_kernel(r, "sp4_c2c_ag_320k_t128");
+        t.sp4_c2c_r3_to_r0        = find_kernel(r, "sp4_c2c_r3_to_r0_t280");
         t.dspark_mtp_3l_super_t5  = find_kernel(r, "mtp_3l_super_t5");
         t.dspark_mtp_3l_super_t20 = find_kernel(r, "mtp_3l_super_t20");
         t.dspark_mtp_3l_super_t40 = find_kernel(r, "mtp_3l_super_t40");
@@ -2436,6 +2443,7 @@ bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batche
 
         // 2. Fence NPU compute before DMA D2D staging of verify_carry -> per-slot staging buffers.
         if (!rt_.sync(rank)) {
+            rt_.shmem_dump_signals(shard_rank(rank), "batched_sync_fail");
             all_ok.store(false, std::memory_order_relaxed);
             return;
         }

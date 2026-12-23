@@ -351,13 +351,33 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         out.rank_roles[(size_t) rank]["moe_sp4_t2048"] = filename;
                         record_nl_meta(rank, "moe_sp4_t2048", "odd");
                         ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "moe_prefill_sp4_tp4_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["moe_sp4_tp4_t2048"] = filename;
+                        record_nl_meta(rank, "moe_sp4_tp4_t2048", "odd");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "neulink_ag_hi_even_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["neulink_ag_hi_even_t2048"] = filename;
+                        record_nl_meta(rank, "neulink_ag_hi_even_t2048", "even");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "neulink_add_even_r", rank) && rank >= 0 && rank < world) {
+                        const std::string role = "neulink_add_even_t2048";
+                        out.rank_roles[(size_t) rank][role] = filename;
+                        record_nl_meta(rank, role, "even");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "neulink_add_odd_r", rank) && rank >= 0 && rank < world) {
+                        const std::string role = "neulink_add_odd_t2048";
+                        out.rank_roles[(size_t) rank][role] = filename;
+                        record_nl_meta(rank, role, "odd");
+                        ++out.mapped_entries;
                     } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) && rank >= 0 && rank < world &&
                                parse_kv_token(entry_key, "parity", parity_val) &&
                                (parity_val == "even" || parity_val == "odd")) {
                         const std::string role = "neulink_add_" + parity_val + "_t2048";
-                        out.rank_roles[(size_t) rank][role] = filename;
-                        record_nl_meta(rank, role, parity_val);
-                        ++out.mapped_entries;
+                        if (!out.rank_roles[(size_t) rank].count(role)) {
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, parity_val);
+                            ++out.mapped_entries;
+                        }
                     }
                 } else if (rows == 5 || rows == 20 || rows == 40) {
                     const std::string tsfx = "_t" + std::to_string(rows);
@@ -398,7 +418,7 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         out.optional_roles[entry_key] = filename;
                         ++out.optional_entries;
                     }
-                } else if (rows == 1 || rows == 4 || rows == 6 || rows == 8 || rows == 16 || rows == 32 || rows == 64 || rows == 128 || rows == 256 || rows == 512) {
+                } else if (rows == 1 || rows == 4 || rows == 6 || rows == 8 || rows == 16 || rows == 56 || rows == 32 || rows == 64 || rows == 128 || rows == 256 || rows == 280 || rows == 512) {
                     const std::string tsfx = "_t" + std::to_string(rows);
                     int               rank = -1;
                     std::string       parity_val;
@@ -491,14 +511,39 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                             record_nl_meta(rank, role, "odd");
                             ++out.mapped_entries;
                         }
+                    } else if (parse_rank_suffix(k_val, "sp4_c2c_shift_r", rank)) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "sp4_c2c_shift" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "sp4_c2c_ag_320k_r", rank)) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "sp4_c2c_ag_320k" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "sp4_c2c_r3_to_r0_r", rank)) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "sp4_c2c_r3_to_r0" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            ++out.mapped_entries;
+                        }
                     } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) &&
                                parse_kv_token(entry_key, "parity", parity_val) &&
                                (parity_val == "even" || parity_val == "odd")) {
                         if (rank >= 0 && rank < world) {
                             const std::string role = "neulink_add_" + parity_val + tsfx;
-                            out.rank_roles[(size_t) rank][role] = filename;
-                            record_nl_meta(rank, role, parity_val);
-                            ++out.mapped_entries;
+                            // Explicit neulink_add_even_r*/neulink_add_odd_r* entries (e.g. Wave-9 fast Split-Half AG)
+                            // take precedence over legacy neulink_add_r*|parity=* entries regardless of JSON key order.
+                            if (!out.rank_roles[(size_t) rank].count(role)) {
+                                out.rank_roles[(size_t) rank][role] = filename;
+                                record_nl_meta(rank, role, parity_val);
+                                ++out.mapped_entries;
+                            }
                         }
                     } else if (parse_rank_suffix(k_val, "lm_head_fused_mxfp8_r", rank) ||
                                parse_rank_suffix(k_val, "lmh_mxfp8_r", rank)) {

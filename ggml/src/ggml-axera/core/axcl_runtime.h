@@ -134,6 +134,16 @@ class mc_device_runtime {
     void * comm_stream_handle(int rank) const { return ranks_[rank]->comm_stream; }
     bool   record_compute_event(int rank);
     bool   wait_compute_on_comm(int rank);
+    bool   record_compute_event2(int rank);
+    bool   wait_compute_on_comm2(int rank);
+    static constexpr int kOverlapEventRing = 40;
+    int    overlap_event_ring_size(int rank) const;
+    bool   record_compute_event_slot(int rank, int slot);
+    bool   wait_compute_on_comm_slot(int rank, int slot);
+    bool   record_compute_event2_slot(int rank, int slot);
+    bool   wait_compute_on_comm2_slot(int rank, int slot);
+    bool   record_comm_event_slot(int rank, int slot);
+    bool   wait_comm_on_compute_slot(int rank, int slot);
     bool   record_comm_event(int rank);
     bool   wait_comm_on_compute(int rank);
     bool   record_compute_chunk_event(int rank, int chunk_idx);
@@ -180,6 +190,11 @@ class mc_device_runtime {
     const neulink_patch_addrs & shmem_patch_addrs(bool is_moe_slot) const {
         return is_moe_slot ? shmem_moe_addrs_ : shmem_attn_addrs_;
     }
+    // Wave-9 P13: Hardware C2C DMA half-AllGather on comm_stream (overlaps sub0 AG with sub1 NPU Attn).
+    bool shmem_comm_overlap_ready() const;
+    bool shmem_sp4_allgather_half_on_comm(int rank, int global_rank, int layer_idx, int half_idx, bool reset_odd_npu_sigs);
+    bool shmem_clear_all_signals();
+    void shmem_dump_signals(int global_rank, const char * tag) const;
 
     void   set_ccl_min_elems(size_t n) { ccl_min_elems_ = n; }
     bool   register_ccl_buffer(int rank, void * ptr, size_t bytes);
@@ -241,7 +256,12 @@ class mc_device_runtime {
         void *                comm_stream        = nullptr;
         void *                dma_done_event      = nullptr;
         void *                compute_done_event  = nullptr;
+        void *                compute_done_event2 = nullptr;
         void *                comm_done_event     = nullptr;
+        int                   overlap_ring_size = 0;
+        void *                compute_done_ring[kOverlapEventRing]  = {};
+        void *                compute_done_ring2[kOverlapEventRing] = {};
+        void *                comm_done_ring[kOverlapEventRing]     = {};
         void *                neulink_order_event = nullptr;
         void *                ccl_comm            = nullptr;
         bool                  ccl_use_shm            = false;
