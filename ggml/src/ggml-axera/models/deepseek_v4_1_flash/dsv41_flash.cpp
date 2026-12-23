@@ -529,21 +529,22 @@ struct dsv41_flash_model final : model {
         return true;
     }
 
-    int run_macro_prefill_2048(int slot_id, int start_pos, int n_tok, bool need_logits, bool in_graph_comm) {
+    int run_macro_prefill_2048(int slot_id, int start_pos, int n_tok, bool need_logits, bool in_graph_comm, int emb_offset = 0) {
         if (!engine.macro_prefill_2048_ready()) return 0;
         const int  reserve_tail  = need_logits ? 1 : 0;
         const bool use_ced_macro = enable_ced && engine.ced_macro_prefill_2048_ready();
         const bool allow_partial = (env_int_dsv41("GGML_AXERA_W9_SP4_PARTIAL", 1) != 0) &&
                                    (engine.mp_active() || engine.sp4_prefill_2048_ready());
         const int  ced_replay    = env_int_dsv41("GGML_AXERA_DSV41_CED_REPLAY_ROWS", DSV41_CED_REPLAY_ROWS);
+        const int  partial_min   = env_int_dsv41("GGML_AXERA_W9_SP4_PARTIAL_MIN", 768);
         int        consumed      = 0;
         while ((n_tok - consumed) >= 2048 + reserve_tail && ((start_pos + consumed) & 1) == 0) {
-            const uint16_t * emb_ptr      = host_emb_scratch.data() + (size_t) consumed * DSV41_HIDDEN;
+            const uint16_t * emb_ptr      = host_emb_scratch.data() + (size_t) (emb_offset + consumed) * DSV41_HIDDEN;
             const bool       ced_enc_only = use_ced_macro && (!need_logits || (n_tok - consumed) >= 2048 + ced_replay);
             const int        rem_after    = n_tok - (consumed + 2048);
             const bool       even_after   = (((start_pos + consumed + 2048) & 1) == 0);
             const bool       next_full    = even_after && (rem_after >= 2048 + reserve_tail);
-            const bool       next_partial = allow_partial && even_after && !next_full && (rem_after >= 1024 + reserve_tail);
+            const bool       next_partial = allow_partial && even_after && !next_full && (rem_after >= partial_min + reserve_tail);
             const bool       is_first_c   = (consumed == 0);
             const bool       is_last_c    = !(next_full || next_partial);
             const int        sp4_flags    = (is_first_c ? 1 : 0) | (is_last_c ? 2 : 0) | 4;
@@ -553,12 +554,12 @@ struct dsv41_flash_model final : model {
             }
             consumed += 2048;
         }
-        // Final partial SP4 T=2048 chunk (1024..1792 valid rows in multiples of 256): beats 4..7 x T=256 by >2x!
+        // Final partial SP4 T=2048 chunk (768..1792 valid rows in multiples of 256): beats 3..7 x T=256 by ~2x!
         if (allow_partial && ((start_pos + consumed) & 1) == 0) {
             const int rem = n_tok - consumed - reserve_tail;
-            if (rem >= 1024 && rem < 2048) {
+            if (rem >= partial_min && rem < 2048) {
                 const int        partial_n = (rem / 256) * 256;
-                const uint16_t * emb_ptr   = host_emb_scratch.data() + (size_t) consumed * DSV41_HIDDEN;
+                const uint16_t * emb_ptr   = host_emb_scratch.data() + (size_t) (emb_offset + consumed) * DSV41_HIDDEN;
                 const int        sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | (partial_n << 8);
                 if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
                                                                   context_len, *comm, *sched, in_graph_comm,
@@ -633,10 +634,33 @@ struct dsv41_flash_model final : model {
         bool       pub_filled    = false;
 
         // Fast-path: single-sequence long prefill chunks via Macro-2048 + Official CED 20L.
+        // If multi-turn continuation starts on an odd position (e.g. prefix cache hit at pos=7305),
+        // consume 1 alignment token via T=1 (~29 ms) so the remaining long chunk aligns even and runs SP4!
         int macro_consumed = 0;
         if (spans.size() == 1 && staged_emb) {
-            macro_consumed = run_macro_prefill_2048(spans[0].slot_id, spans[0].start_pos, n_tok, need_logits, in_graph_comm);
-            if (macro_consumed < 0) return GGML_STATUS_FAILED;
+            int align_prefix = 0;
+            const int partial_min_align = env_int_dsv41("GGML_AXERA_W9_SP4_PARTIAL_MIN", 768);
+            if (((spans[0].start_pos & 1) != 0) && n_tok >= partial_min_align + 2 &&
+                engine.macro_prefill_2048_ready() && !spans[0].rows.empty()) {
+                const int bi1 = select_carry_bucket(1, /*allow_t1_t6=*/true);
+                if (bi1 >= 0) {
+                    dsv41_tribucket_step st1{};
+                    st1.start_pos    = spans[0].start_pos;
+                    st1.valid_tokens = 1;
+                    st1.bucket_rows  = DSV41_BUCKET_ROWS[bi1];
+                    dsv41_pending_step ps1{ spans[0].slot_id, st1, { spans[0].rows[0] }, spans[0].start_pos };
+                    if (!run_batched_group({ ps1 }, bi1, /*run_tails=*/false, /*need_logits=*/false,
+                                           staged_emb, stage_rows, in_graph_comm, row_to_oi,
+                                           /*is_prefill_commit=*/true, pub_filled)) {
+                        return GGML_STATUS_FAILED;
+                    }
+                    align_prefix = 1;
+                }
+            }
+            const int mc = run_macro_prefill_2048(spans[0].slot_id, spans[0].start_pos + align_prefix,
+                                                  n_tok - align_prefix, need_logits, in_graph_comm, align_prefix);
+            if (mc < 0) return GGML_STATUS_FAILED;
+            macro_consumed = align_prefix + mc;
             if (macro_consumed >= n_tok) {
                 auto & stx = slot_tx[(size_t) spans[0].slot_id];
                 stx.committed_pos = spans[0].start_pos + macro_consumed;
