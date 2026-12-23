@@ -150,6 +150,7 @@ struct dsv41_rank_weights {
     std::array<std::map<std::string, mc_buffer>, DSV41_LAYERS> attn;
     std::array<std::map<std::string, mc_buffer>, DSV41_LAYERS> attn_tp4;
     std::array<std::map<std::string, mc_buffer>, DSV41_LAYERS> moe;
+    std::array<std::map<std::string, mc_buffer>, DSV41_LAYERS> moe_ep4_shadow;  // Hybrid-CED L0..L19 EP4 shadow experts
     std::map<std::string, mc_buffer>                           lm_head;
     std::map<std::string, mc_buffer>                           dspark_proj;
     std::array<std::map<std::string, mc_buffer>, 3>            mtp_attn;
@@ -177,7 +178,7 @@ struct dsv41_rank_weights {
         free_bank_map(mtp_super_banks);
         free_map(dspark_proj);
         free_map(lm_head);
-        for (int l = DSV41_LAYERS - 1; l >= 0; --l) { free_map(moe[l]); free_map(attn_tp4[l]); free_map(attn[l]); }
+        for (int l = DSV41_LAYERS - 1; l >= 0; --l) { free_map(moe_ep4_shadow[l]); free_map(moe[l]); free_map(attn_tp4[l]); free_map(attn[l]); }
         for (int g = 11; g >= 0; --g) free_bank_map(sb_banks[(size_t) g]);
         bank_aliases.clear();
         loaded     = false;
@@ -436,13 +437,13 @@ class dsv41_rank_engine {
                                                comm_group &          comm,
                                                multichip_scheduler & sched,
                                                bool                  in_graph_comm = false,
-                                               bool                  ced_enc_only  = false);
+                                               bool                  ced_enc_only  = false, int sp4_flags = 3);
     bool run_macro_prefill_2048_sp4_mp_worker(int                           slot_id,
                                               int                           start_pos,
                                               uint16_t *                    shm_emb_2048,
                                               int                           context_len,
                                               bool                          ced_enc_only,
-                                              const std::function<void()> & barrier);
+                                              const std::function<void()> & barrier, int sp4_flags = 3);
 
     bool attn_tp4() const { return attn_tp4_; }
     int  loaded_kernel_count(int rank) const;
@@ -456,6 +457,8 @@ class dsv41_rank_engine {
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           moe_bucket{};
         const mc_kernel_handle *                                                          moe_macro_2048 = nullptr;
         const mc_kernel_handle *                                                          moe_macro_2048_sp4 = nullptr;
+        const mc_kernel_handle *                                                          moe_macro_2048_sp4_tp4 = nullptr;
+        const mc_kernel_handle *                                                          neulink_ag_hi_even_2048 = nullptr;
         const mc_kernel_handle *                                                          sp4_mhc_ffn_prep_512 = nullptr;
         const mc_kernel_handle *                                                          sp4_kv_append_swa = nullptr;
         const mc_kernel_handle *                                                          sp4_kv_append_full = nullptr;
@@ -468,6 +471,9 @@ class dsv41_rank_engine {
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           neulink_add_odd_bucket{};
         const mc_kernel_handle *                                                          neulink_add_even_2048    = nullptr;
         const mc_kernel_handle *                                                          neulink_add_odd_2048     = nullptr;
+        const mc_kernel_handle *                                                          sp4_c2c_shift            = nullptr;
+        const mc_kernel_handle *                                                          sp4_c2c_ag_320k          = nullptr;
+        const mc_kernel_handle *                                                          sp4_c2c_r3_to_r0         = nullptr;
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t5   = nullptr;
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t20  = nullptr;
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t40  = nullptr;
@@ -620,7 +626,7 @@ class dsv41_rank_engine {
     std::vector<macro_2048_rank_buffers> macro_2048_bufs_;
     std::vector<macro_2048_rank_plan>    macro_2048_plans_;
 
-    // Wave-8 P0: SP4 (2x256 tokens/chip) Replicated 64-Head Prefill resources & static plan
+    // Wave-8/9 SP4 (2x256 tokens/chip) Replicated 64-Head Prefill resources & static plan
     struct sp4_2048_rank_buffers {
         bool      allocated = false;
         mc_buffer swa_scratch;
@@ -633,15 +639,20 @@ class dsv41_rank_engine {
         mc_buffer tmp_q_rep;
     };
     struct sp4_2048_layer_exec {
+        bool              fused_ffn = false;
         dsv41_kernel_call kv_append[2]{};
         dsv41_kernel_call attn_rep[2]{};
         dsv41_kernel_call ffn_prep{};
         dsv41_kernel_call mid_x_ag{};
+        dsv41_kernel_call mid_x_ag_hi{};
         dsv41_kernel_call moe_sp4{};
     };
     struct sp4_2048_rank_plan {
         bool                                          ready = false;
         std::array<sp4_2048_layer_exec, DSV41_LAYERS> layers{};
+        dsv41_kernel_call                             c2c_shift{};
+        dsv41_kernel_call                             c2c_ag_320k{};
+        dsv41_kernel_call                             c2c_r3_to_r0{};
     };
     bool                              ensure_sp4_2048_resources();
     bool                              build_sp4_2048_exec_plan();
@@ -668,9 +679,11 @@ class dsv41_rank_engine {
     bool                                 attn_need_tp4_  = false;
     bool                                 macro_attn_tp4_ = false;
     std::array<bool, DSV41_NUM_BUCKETS>  bucket_attn_tp4_{};
-    bool                                 mtp_attn_tp4_   = false;
-    size_t                               attn_q_cols_    = 32768u;
-    bool                                 ready_         = false;
+    bool                                 mtp_attn_tp4_       = false;
+    bool                                 moe_tp4_primary_    = false;
+    int                                  sp4_last_valid_mask_= 2048;
+    size_t                               attn_q_cols_        = 32768u;
+    bool                                 ready_              = false;
 };
 
 bool dsv41_pread_file_slice(const std::string & path, uint64_t offset, void * dst, size_t bytes);

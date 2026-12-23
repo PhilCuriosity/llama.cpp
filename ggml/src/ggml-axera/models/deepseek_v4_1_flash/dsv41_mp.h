@@ -147,7 +147,7 @@ public:
     bool load_checkpoint_weights();
     bool build_batched_exec_plan(int bucket_idx, bool enable_dspark, bool use_carry_pool);
     bool run_macro_prefill_2048_all_ranks_slot(int slot_id, int start_pos, const uint16_t * emb_2048_bf16,
-                                               int context_len, bool in_graph_comm, bool ced_enc_only = false);
+                                               int context_len, bool in_graph_comm, bool ced_enc_only = false, int sp4_flags = 3);
     bool commit_dspark_main_x(int slot_id, int src_bank, int row_start, int n_acc, int accept_start_pos);
     bool run_batched_mega(int bank, const uint16_t * emb_bf16, int bucket_rows,
                           const std::vector<dsv41_batched_seq_item> & items, int bucket_idx, int context_len,

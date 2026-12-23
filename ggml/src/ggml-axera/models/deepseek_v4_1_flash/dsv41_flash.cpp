@@ -533,15 +533,40 @@ struct dsv41_flash_model final : model {
         if (!engine.macro_prefill_2048_ready()) return 0;
         const int  reserve_tail  = need_logits ? 1 : 0;
         const bool use_ced_macro = enable_ced && engine.ced_macro_prefill_2048_ready();
+        const bool allow_partial = (env_int_dsv41("GGML_AXERA_W9_SP4_PARTIAL", 1) != 0) &&
+                                   (engine.mp_active() || engine.sp4_prefill_2048_ready());
+        const int  ced_replay    = env_int_dsv41("GGML_AXERA_DSV41_CED_REPLAY_ROWS", DSV41_CED_REPLAY_ROWS);
         int        consumed      = 0;
         while ((n_tok - consumed) >= 2048 + reserve_tail && ((start_pos + consumed) & 1) == 0) {
             const uint16_t * emb_ptr      = host_emb_scratch.data() + (size_t) consumed * DSV41_HIDDEN;
-            const bool       ced_enc_only = use_ced_macro && ((n_tok - consumed) >= 2048 + DSV41_CED_REPLAY_ROWS);
+            const bool       ced_enc_only = use_ced_macro && (!need_logits || (n_tok - consumed) >= 2048 + ced_replay);
+            const int        rem_after    = n_tok - (consumed + 2048);
+            const bool       even_after   = (((start_pos + consumed + 2048) & 1) == 0);
+            const bool       next_full    = even_after && (rem_after >= 2048 + reserve_tail);
+            const bool       next_partial = allow_partial && even_after && !next_full && (rem_after >= 1024 + reserve_tail);
+            const bool       is_first_c   = (consumed == 0);
+            const bool       is_last_c    = !(next_full || next_partial);
+            const int        sp4_flags    = (is_first_c ? 1 : 0) | (is_last_c ? 2 : 0) | 4;
             if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
-                                                              context_len, *comm, *sched, in_graph_comm, ced_enc_only)) {
+                                                              context_len, *comm, *sched, in_graph_comm, ced_enc_only, sp4_flags)) {
                 return -1;
             }
             consumed += 2048;
+        }
+        // Final partial SP4 T=2048 chunk (1024..1792 valid rows in multiples of 256): beats 4..7 x T=256 by >2x!
+        if (allow_partial && ((start_pos + consumed) & 1) == 0) {
+            const int rem = n_tok - consumed - reserve_tail;
+            if (rem >= 1024 && rem < 2048) {
+                const int        partial_n = (rem / 256) * 256;
+                const uint16_t * emb_ptr   = host_emb_scratch.data() + (size_t) consumed * DSV41_HIDDEN;
+                const int        sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | (partial_n << 8);
+                if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
+                                                                  context_len, *comm, *sched, in_graph_comm,
+                                                                  /*ced_enc_only=*/false, sp4_flags)) {
+                    return -1;
+                }
+                consumed += partial_n;
+            }
         }
         return consumed;
     }

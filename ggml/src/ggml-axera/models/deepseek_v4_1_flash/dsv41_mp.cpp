@@ -343,10 +343,15 @@ bool dsv41_mp_coordinator::build_batched_exec_plan(int bucket_idx, bool enable_d
 bool dsv41_mp_coordinator::run_macro_prefill_2048_all_ranks_slot(int slot_id, int start_pos,
                                                                  const uint16_t * emb_2048_bf16,
                                                                  int context_len, bool in_graph_comm,
-                                                                 bool ced_enc_only) {
+                                                                 bool ced_enc_only, int sp4_flags) {
     if (!shm_ || !emb_2048_bf16) return false;
-    std::memcpy(shm_->emb_bf16, emb_2048_bf16, 2048u * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
-    shm_->arg_i0 = slot_id; shm_->arg_i1 = start_pos; shm_->arg_i2 = context_len;
+    const int n_valid = ((sp4_flags >> 8) > 0) ? std::min(2048, sp4_flags >> 8) : 2048;
+    std::memcpy(shm_->emb_bf16, emb_2048_bf16, (size_t) n_valid * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+    if (n_valid < 2048) {
+        std::memset(shm_->emb_bf16 + (size_t) n_valid * (size_t) DSV41_HIDDEN, 0,
+                    (size_t) (2048 - n_valid) * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+    }
+    shm_->arg_i0 = slot_id; shm_->arg_i1 = start_pos; shm_->arg_i2 = context_len; shm_->arg_i3 = sp4_flags;
     shm_->arg_b0 = in_graph_comm ? 1u : 0u; shm_->arg_b1 = ced_enc_only ? 1u : 0u;
     return dispatch_cmd(dsv41_mp_cmd::MACRO_PREFILL_2048);
 }
@@ -603,7 +608,8 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                                        eng.sp4_prefill_2048_ready() && ((shm->arg_i1 % 2) == 0);
                 if (use_sp4) {
                     ok = eng.run_macro_prefill_2048_sp4_mp_worker(
-                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, shm->arg_b1 != 0, barrier_fn);
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, shm->arg_b1 != 0, barrier_fn,
+                        shm->arg_i3 ? shm->arg_i3 : 3);
                 } else {
                     ok = eng.run_macro_prefill_2048_all_ranks_slot(shm->arg_i0, shm->arg_i1, shm->emb_bf16,
                                                                    shm->arg_i2, local_comm, local_sched,
